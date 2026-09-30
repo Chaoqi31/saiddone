@@ -1,3 +1,19 @@
+# SaidDone v2.1.0 (unreleased)
+
+## New
+
+- **Ask Anything searches the web.** With a free [Tavily](https://app.tavily.com) key (Settings → Speech & AI), questions that need today's information are answered from real pages, with sources. "搜一下 X" without a named site is answered inline too; naming a site ("在B站搜索…") still opens it. Without a key everything works exactly as before.
+- **A tone per website.** Personalization can set a tone for a site (technical on `github.com`, casual elsewhere) in Safari and Chrome-family browsers. A rule covers its subdomains and beats the app's own tone.
+- **Answers structure themselves.** Ask replies past three paragraphs use numbered points and short headings.
+- **Update notices.** SaidDone tells you when GitHub has a newer release, and the daily version check can be turned off (General), leaving a fully local install reaching no one.
+
+## Fixed
+
+- A microphone that disappears mid-recording (AirPods into the case, a USB interface unplugged) now ends the recording with the speech already captured, instead of silently recording nothing until you stop.
+- Model downloads through hf-mirror.com that fail on missing file metadata now fall back to Hugging Face directly, so the first-run download works in mainland-China networks.
+- `saiddone-cli` reports an unknown `--speech` or `--ai` vendor by name instead of an audio error, and a custom speech endpoint reads the right key.
+- The test suite runs on machines with only the Command Line Tools installed.
+
 # SaidDone v2.0.0
 
 SaidDone 2 is a rewrite. It adds the `fn` key, hands-free and hold-to-talk recording, a durable history with retry, and a dictionary that learns from your corrections.
