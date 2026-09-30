@@ -292,6 +292,7 @@ public enum Ask {
         - 若提供了 <selection>，且请求是修改它（改写、润色、缩短、扩写、翻译、改格式、改语气等）：第一行写 "EDIT:"，正文是修改后的完整文本本身，可以直接替换原文。
         - 其他情况（提问、解释、总结、查询、生成新内容，或没有 <selection>）：第一行写 "ANSWER:"，正文是回答。
         - 正文使用用户请求所用的语言；中文用简体。不要解释格式，不要复述请求，不要加引号或 markdown 代码块。
+        - 回答超过三段时用结构呈现：编号列表列要点，必要时加简短小标题；短回答保持自然段落。
         """
         if selection.isEmpty { system += "\n- 本次没有 <selection>。" }
         if !results.isEmpty {
@@ -388,12 +389,12 @@ public struct AskIntent: Equatable, Sendable {
     }
 }
 
-/// Questions whose answer is newer than the model's training. Word heuristics; a miss only means the model
-/// answers from what it knows, so they err toward recall.
+/// Questions whose answer is newer than the model's training. Word heuristics, loose on purpose: a wasted search
+/// costs a second, a missed one answers from stale knowledge. A statement that mentions today still triggers a
+/// search in Ask mode, which is the rarer input there and still gets a reasonable answer.
 public enum SearchGate {
     private static let pattern = [
-        "最新", "最近", "今天", "今天.*\\?|今天.*？|今天.*吗|今天.*呢", "现在", "目前", "今年", "新闻",
-        "股价", "汇率", "天气", "发布了", "上线了", "直播",
+        "最新", "最近", "今天", "现在", "目前", "今年", "新闻", "股价", "汇率", "天气", "发布了", "上线了", "直播",
         "latest", "newest", "current(ly)?", "today('s)?", "this (week|month|year|quarter)",
         "recent(ly)?", "news", "stock price", "weather", "who won", "what time is it", "score",
     ].joined(separator: "|")

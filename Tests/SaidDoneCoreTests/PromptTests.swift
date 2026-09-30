@@ -73,6 +73,7 @@ struct PromptTests {
         let prompt = Ask.prompt(request: "什么是二分查找", selection: "", .none)
         #expect(!prompt.user.contains("<search_results>"))
         #expect(!prompt.system.contains("Sources:"))
+        #expect(prompt.system.contains("编号列表"))
     }
 }
 
