@@ -21,6 +21,11 @@ final class Recorder {
     private(set) var isRecording = false
     private(set) var isMetering = false
 
+    /// Fires when a route change kills the input mid-recording and it cannot be restarted (the microphone
+    /// disappeared). The recording then ends with whatever was captured, instead of silently keeping a dead
+    /// tap until the user stops it.
+    var onCaptureLost: (() -> Void)?
+
     @ObservationIgnored private var engine: AVAudioEngine?
     @ObservationIgnored private var capture: Capture?
     @ObservationIgnored private var routeObserver: NSObjectProtocol?
@@ -121,6 +126,9 @@ final class Recorder {
             if !engine.isRunning { try engine.start() }
         } catch {
             log.error("recorder: restart after route change failed: \(error.localizedDescription, privacy: .public)")
+            let wasRecording = isRecording
+            stopEngine()
+            if wasRecording { onCaptureLost?() }
         }
     }
 

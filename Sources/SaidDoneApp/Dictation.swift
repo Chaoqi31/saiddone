@@ -162,6 +162,9 @@ final class Dictation {
         notice = nil
         answers.close()
         corrections?.stop()
+        // A microphone that vanishes mid-recording (AirPods in the case, a USB interface unplugged) ends the
+        // recording with the speech already captured.
+        recorder.onCaptureLost = { [weak self] in self?.raise(.finish) }
         do {
             if try recorder.start(settings.prefs.microphone), case let .device(_, name) = settings.prefs.microphone {
                 show(.microphoneMissing(name))
