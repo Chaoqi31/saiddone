@@ -31,7 +31,7 @@ SaidDone is a free, open-source alternative to Typeless and Wispr Flow. Speech r
 |---|---|---|
 | **Voice Input** | `fn` or `⌃⌥D` | What you said, with filler words, false starts and self-corrections removed, and punctuation fixed. |
 | **Translation** | `fn` `⇧` or `⌃⌥T` | What you said, translated into your target language. |
-| **Ask Anything** | `fn` `⌃` or `⌃⌥A` | Select text and say what to do with it ("make this more formal"), or ask a question and read the answer in a floating panel. "Search swift actors on YouTube" opens the results page. |
+| **Ask Anything** | `fn` `⌃` or `⌃⌥A` | Select text and say what to do with it ("make this more formal"), or ask a question and read the answer in a floating panel. "Search swift actors on YouTube" opens the results page; with a free [Tavily](https://app.tavily.com) key, questions about today's world are answered from real pages, with sources. |
 
 Every shortcut works two ways:
 
@@ -44,7 +44,7 @@ Also included:
 
 - **History.** Every recording is saved with its audio before any engine runs, so a crash, a quit or a network failure never loses what you said. Failed entries keep their recording and can run again. Search, copy, and filter by mode.
 - **Dictionary.** Add names and jargon SaidDone gets wrong, with the ways it mishears them. When you fix a word right after SaidDone types it, SaidDone learns the fix. CSV import and export.
-- **Personalization.** Describe yourself ("iOS developer, I mix English tech terms into Chinese"), set a default tone, and give specific apps their own tone.
+- **Personalization.** Describe yourself ("iOS developer, I mix English tech terms into Chinese"), set a default tone, give specific apps their own tone, and in Safari and Chrome-family browsers a tone per site (technical on `github.com`, casual elsewhere).
 - **Stats.** Words dictated, typing time saved, and speaking pace.
 - **Shortcuts your way.** Any mode can have several shortcuts: `fn` combinations, right-side modifier keys, key combinations, function keys, or mouse buttons.
 - **English and Simplified Chinese interface.** It switches instantly, without a restart.
@@ -65,7 +65,8 @@ On-device models download once from Hugging Face. Where Hugging Face is slow or 
 ## Privacy
 
 - With both halves on your Mac, your audio and text never leave it, and SaidDone works offline.
-- A cloud speech engine receives your audio. A cloud AI receives the transcript, your dictionary terms, your personalization text, and, in Ask Anything, the text you selected.
+- A cloud speech engine receives your audio. A cloud AI receives the transcript, your dictionary terms, your personalization text, and, in Ask Anything, the text you selected. With web search on, Tavily receives the search query.
+- To read the browser tab's site for site tones, SaidDone asks Accessibility for the tab's address, in Safari and Chrome-family browsers only. The address picks the tone and is then dropped; it is not stored or sent anywhere.
 - History, the dictionary and settings stay in `~/Library/Application Support/SaidDone`. API keys are in the Keychain.
 - SaidDone reads another app's text field in two cases only: the selection you ask about, and the field it just typed into, for 20 seconds, to learn your corrections. **Learn from my corrections** turns the second off.
 
