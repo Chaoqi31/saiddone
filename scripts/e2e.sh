@@ -22,6 +22,7 @@ CLIPS="$(mktemp -d)"
 trap 'rm -rf "$CLIPS"; [[ -n "${STUB:-}" ]] && kill $STUB 2>/dev/null' EXIT
 say -v Tingting -o "$CLIPS/list.aiff" "嗯，我今天要做的事情，首先修复登录页面的 bug，然后写单元测试，最后把新版本部署到生产环境。"
 say -v Tingting -o "$CLIPS/ask.aiff" "搜一下 Swift 最新版本"
+say -v Tingting -o "$CLIPS/translate.aiff" "明天早上提醒我给客户发邮件"
 say -v Samantha -o "$CLIPS/english.aiff" "Um, so I think we should, like, move the meeting to Friday. Actually no, let's do Monday morning instead."
 
 swift build --product saiddone-cli
@@ -39,6 +40,7 @@ for clip in "$CLIPS"/*.aiff; do
   language="zh"
   case "$(basename "$clip")" in
     ask.aiff) mode="ask" ;;
+    translate.aiff) mode="translate:en" ;;
     english.aiff) language="en" ;;
   esac
   .build/debug/saiddone-cli run "$clip" --mode "$mode" --language "$language" --terms "API,bug" "$@" || true
