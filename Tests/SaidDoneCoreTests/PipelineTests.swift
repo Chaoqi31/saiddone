@@ -210,3 +210,61 @@ struct PipelineTests {
         #expect(Budget.ai(local: false, audio: .seconds(60)) == .seconds(24))
     }
 }
+
+/// Random engine behaviors through the real pipeline: every job must terminate, a success always carries the
+/// words heard and a non-empty output, a failure keeps the transcript it already had, and an empty AI reply is
+/// never presented as success. Seeded, so a failure replays.
+struct PipelinePropertyTests {
+    private struct LCG: RandomNumberGenerator {
+        var state: UInt64
+        init(seed: UInt64) { state = seed &* 6364136223846793005 &+ 1442695040888963407 }
+        mutating func next() -> UInt64 {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return state
+        }
+    }
+
+    @Test(arguments: Array(0..<20))
+    func randomEngineBehaviorAlwaysEndsSomewhereSound(seed: UInt64) async {
+        var rng = LCG(seed: seed &+ 1)
+        let replies: [Result<String, EngineError>] = [
+            .success("Done, shipped."), .success(""), .failure(.offline), .failure(.timedOut),
+            .failure(.unauthorized), .failure(.badResponse),
+        ]
+        let searches: [Result<[SearchHit], EngineError>?] = [nil, .success([SearchHit(title: "Swift 6.2", url: "https://swift.org", snippet: "released today")]), .failure(.offline)]
+
+        for job in 0..<15 {
+            let request: Request = switch rng.next() % 3 {
+            case 0: .dictate
+            case 1: .translate(to: .english)
+            default: .ask(selection: rng.next() % 2 == 0 ? "selected words" : "")
+            }
+            var chosen: [Result<String, EngineError>] = []
+            for _ in 0..<(Int(rng.next() % 3) + 1) { chosen.append(replies[Int(rng.next() % 6)]) }
+            let search = ScriptedSearch(searches[Int(rng.next() % 3)])
+
+            let (result, _) = await run(heard: "ship it on friday", replies: chosen, request, search: search)
+            switch result {
+            case let .success(value):
+                let outputText: String? = switch value.output {
+                case let .insert(text): text
+                case let .replaceSelection(text): text
+                case let .answer(text): text
+                case .open: "url"
+                case .nothing: nil
+                }
+                if value.transcript != "ship it on friday" || (outputText ?? "").isEmpty {
+                    #expect(Bool(false), "seed \(seed) job \(job): success carried \(value)")
+                    return
+                }
+            case let .failure(failure):
+                let transcriptSound = failure.transcript == nil || failure.transcript == "ship it on friday"
+                if !transcriptSound {
+                    #expect(Bool(false), "seed \(seed) job \(job): failure transcript \(failure.transcript ?? "nil")")
+                    return
+                }
+            }
+        }
+        #expect(Bool(true))
+    }
+}
