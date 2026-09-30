@@ -24,6 +24,7 @@ final class AppRoot: NSObject, NSApplicationDelegate {
     let answers: AnswerPanel
     let dictation: Dictation
     let loginItem = LoginItem()
+    let updates = Updates()
     let navigation = Navigation()
     private(set) var windows: Windows!
 
@@ -121,6 +122,7 @@ final class AppRoot: NSObject, NSApplicationDelegate {
         Observe.track { self.settings.prefs.historyRetention } apply: { retention in
             Task { await self.history.prune(retention) }
         }
+        Observe.track { self.settings.prefs.checkForUpdates } apply: { self.updates.setEnabled($0) }
         // Loads the chosen models ahead of the first job, again whenever the choice changes or a download lands.
         Observe.track { () -> Warmup? in
             guard self.vault.state != .loading else { return nil }

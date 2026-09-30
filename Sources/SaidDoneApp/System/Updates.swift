@@ -18,9 +18,15 @@ final class Updates {
 
     private static let latest = URL(string: "https://api.github.com/repos/Chaoqi31/saiddone/releases/latest")!
 
-    func start() {
-        guard current != nil else { return }
-        Task {
+    private var task: Task<Void, Never>?
+
+    /// Starts or stops the daily check. Turning it off makes a fully local install reach no one.
+    func setEnabled(_ on: Bool) {
+        guard current != nil else { return }  // development builds: nothing to compare
+        task?.cancel()
+        task = nil
+        guard on else { return }
+        task = Task {
             while !Task.isCancelled {
                 await check()
                 try? await Task.sleep(for: .seconds(86_400))

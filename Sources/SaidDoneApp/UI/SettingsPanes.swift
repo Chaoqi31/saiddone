@@ -43,12 +43,22 @@ struct GeneralPane: View {
             }
             Section {
                 LabeledContent(tr("Version"), value: Self.version)
+                if let release = root.updates.available {
+                    Button {
+                        root.updates.open()
+                    } label: {
+                        Label(tr("Version %@ is available", release.version), systemImage: "arrow.up.circle")
+                    }
+                }
+                Toggle(tr("Check for updates"), isOn: $settings.prefs.checkForUpdates)
                 HStack {
                     Button(tr("Setup Assistant…")) { root.windows.showOnboarding() }
                     Button(tr("Show Data Folder")) {
                         NSWorkspace.shared.activateFileViewerSelecting([AppPaths.standard.root])
                     }
                 }
+            } footer: {
+                Text(tr("A daily, data-free version check with GitHub. Turn it off and a fully local SaidDone reaches no one."))
             }
         }
         .formStyle(.grouped)

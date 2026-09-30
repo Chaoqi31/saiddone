@@ -19,6 +19,8 @@ public struct Preferences: Codable, Equatable, Sendable {
     public var interfaceLanguage: InterfaceLanguage = .system
     public var historyRetention: Retention = .forever
     public var learnFromCorrections = true
+    /// A daily, data-free version ping to GitHub. Off makes a fully local install reach no one.
+    public var checkForUpdates = true
     public var personalization = Personalization()
     public var onboardingCompleted = false
 
