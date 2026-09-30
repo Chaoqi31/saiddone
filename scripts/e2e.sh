@@ -7,7 +7,7 @@
 #   scripts/e2e.sh --stub                                   # no cloud key needed: AI and search answered by scripts/stub-cloud.py
 #
 # Needs the Tingting and Samantha voices (System Settings → Accessibility → Spoken Content) and, for on-device
-# speech, a downloaded model: `swift run saiddone-cli download whisper`.
+# speech, a downloaded model: `swift run saiddone-cli download whisper` (default stub run uses the compact one).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -15,7 +15,7 @@ if [[ "${1:-}" == "--stub" ]]; then
   shift
   python3 scripts/stub-cloud.py 8765 2>/tmp/saiddone-stub.log &
   STUB=$!
-  set -- --speech whisper --ai "http://127.0.0.1:8765/v1#stub" --search http://127.0.0.1:8765/v1/search "$@"
+  set -- --speech whisper:compact --ai "http://127.0.0.1:8765/v1#stub" --search http://127.0.0.1:8765/v1/search "$@"
 fi
 
 CLIPS="$(mktemp -d)"
