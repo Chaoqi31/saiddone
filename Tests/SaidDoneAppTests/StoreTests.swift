@@ -181,3 +181,40 @@ struct ModelLibraryTests {
         library.remove(model)  // and removing again is safe
     }
 }
+
+import AppKit
+import ApplicationServices
+
+/// Only meaningful where Accessibility is not granted, so paste degrades to the clipboard: on a trusted machine
+/// insert would synthesize a real ⌘V into whatever is frontmost.
+@Suite(.enabled(if: !AXIsProcessTrusted()))
+@MainActor
+struct AnswerPanelTests {
+    @Test func insertPutsTheAnswerOnTheClipboardAndCloses() {
+        let panel = AnswerPanel(inserter: Inserter())
+        panel.show(question: "q", answer: "Swift 6.2, with sources.")
+        #expect(panel.isVisible)
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        panel.insert()
+        #expect(!panel.isVisible)
+        #expect(pasteboard.string(forType: .string) == "Swift 6.2, with sources.")
+    }
+
+    @Test func copyKeepsThePanelOpen() {
+        let panel = AnswerPanel(inserter: Inserter())
+        panel.show(question: "q", answer: "text")
+        NSPasteboard.general.clearContents()
+        panel.copy()
+        #expect(panel.isVisible)
+        #expect(NSPasteboard.general.string(forType: .string) == "text")
+    }
+
+    @Test func actingWithNothingShownChangesNothing() {
+        let panel = AnswerPanel(inserter: Inserter())
+        panel.insert()
+        panel.copy()
+        panel.close()
+        #expect(!panel.isVisible)
+    }
+}
