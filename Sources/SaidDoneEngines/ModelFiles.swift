@@ -41,6 +41,11 @@ public struct ModelFiles: Sendable {
             try Data().write(to: marker(model))
             progress(1)
         } catch let error as DownloadError {
+            // The mirror sometimes answers file HEADs without the size and location the Hub client needs, which
+            // fails before a byte moves. Direct Hugging Face works then, so try it before giving up.
+            if case let .failed(text) = error, mirror, text.contains("metadata") {
+                return try await download(model, mirror: false, progress: progress)
+            }
             throw error
         } catch is CancellationError {
             throw .cancelled

@@ -34,6 +34,7 @@ struct Run: AsyncParsableCommand {
     @Option(help: "Spoken language code, or auto.") var language = "zh"
     @Option var speech = "whisper"
     @Option var ai = "deepseek:deepseek-flash"
+    @Option(help: "tavily, or a <base URL> to stub it. Key from SAIDDONE_KEY_TAVILY or SAIDDONE_KEY.") var search: String?
     @Option(help: "host:port") var proxy: String?
     @Option(help: "Dictionary terms: Term or Term=misheard|misheard, comma separated.") var terms = ""
 
@@ -42,8 +43,10 @@ struct Run: AsyncParsableCommand {
         let proxy = try proxy.map(parseProxy)
         let speechEngine = try parseSpeech(speech)
         let aiEngine = try parseAI(ai)
+        let searchSetup = try search.flatMap(parseSearch)
         let setup = EngineSetup(speech: SpeechSetup(speechEngine, key: key(speechEngine.vendor), proxy: proxy),
-                                ai: AISetup(aiEngine, key: key(aiEngine.vendor), proxy: proxy))
+                                ai: AISetup(aiEngine, key: key(aiEngine.vendor), proxy: proxy),
+                                search: searchSetup)
         var lexicon = Lexicon()
         for entry in terms.split(separator: ",") {
             let parts = entry.split(separator: "=", maxSplits: 1)
@@ -117,8 +120,7 @@ struct ListModels: AsyncParsableCommand {
 
 // MARK: - Parsing
 
-private func parseSpeech(_ spec: String) throws -> SpeechEngine {
-    let (name, argument) = split(spec)
+private func parseSpeech(_ spec: String) throws -> SpeechEngine {    let (name, argument) = split(spec)
     switch name {
     case "whisper":
         switch argument ?? "turbo" {
@@ -166,6 +168,17 @@ private func parseProxy(_ spec: String) throws -> Proxy {
 private func split(_ spec: String) -> (String, String?) {
     guard let colon = spec.firstIndex(of: ":") else { return (spec, nil) }
     return (String(spec[..<colon]), String(spec[spec.index(after: colon)...]))
+}
+
+private func parseSearch(_ spec: String) throws -> SearchSetup? {
+    if spec == "tavily" {
+        let key = key(.tavily)
+        return key.isEmpty ? nil : SearchSetup(key: key, proxy: nil)
+    }
+    guard let url = URL(string: spec), let scheme = url.scheme, ["http", "https"].contains(scheme) else {
+        throw ValidationError("Unknown search engine \(spec)")
+    }
+    return SearchSetup(key: "stub", proxy: nil, endpoint: url)
 }
 
 private func key(_ vendor: VendorID?) -> String {
