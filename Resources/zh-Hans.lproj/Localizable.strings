@@ -257,6 +257,11 @@
 "How your text should sound. Leave it empty to keep the tone you speak in." = "希望文字呈现的语气。留空则保持你说话时的语气。";
 "For example: formal" = "例如：正式";
 "Add App…" = "添加 App…";
+"Tone on websites" = "网站上的语气";
+"Website" = "网站";
+"For example: github.com" = "例如：github.com";
+"For example: technical" = "例如：技术化";
+"Applies while you dictate into that site in your browser. Covers its subdomains too." = "在浏览器里对该网站听写时生效，子域名同样适用。";
 "Tone in specific apps" = "特定 App 中的语气";
 "For example, formal in Mail and casual in Messages." = "例如，在“邮件”中正式，在“信息”中随意。";
 

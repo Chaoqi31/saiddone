@@ -231,6 +231,38 @@ struct PersonalizationPane: View {
             } footer: {
                 Text(tr("For example, formal in Mail and casual in Messages."))
             }
+            Section {
+                ForEach(sites, id: \.self) { host in
+                    HStack {
+                        Image(systemName: "globe").frame(width: 20)
+                        Text(verbatim: host).frame(width: 140, alignment: .leading)
+                        TextField(tr("Tone"), text: siteTone(host), prompt: Text(tr("For example: technical")))
+                            .labelsHidden()
+                        Button { settings.prefs.personalization.toneBySite[host] = nil } label: {
+                            Image(systemName: "minus.circle")
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel(tr("Remove"))
+                    }
+                }
+                HStack {
+                    Image(systemName: "globe").frame(width: 20).foregroundStyle(.tertiary)
+                    TextField(tr("Website"), text: $newSite, prompt: Text(tr("For example: github.com")))
+                        .labelsHidden()
+                        .onSubmit(addSite)
+                    TextField(tr("Tone"), text: $newSiteTone, prompt: Text(tr("For example: technical")))
+                        .labelsHidden()
+                        .onSubmit(addSite)
+                    Button(action: addSite) { Image(systemName: "plus.circle") }
+                        .buttonStyle(.borderless)
+                        .disabled(Personalization.host(newSite) == nil)
+                        .accessibilityLabel(tr("Add"))
+                }
+            } header: {
+                Text(tr("Tone on websites"))
+            } footer: {
+                Text(tr("Applies while you dictate into that site in your browser. Covers its subdomains too."))
+            }
         }
         .formStyle(.grouped)
     }
@@ -239,9 +271,29 @@ struct PersonalizationPane: View {
         settings.prefs.personalization.toneByApp.keys.sorted { Apps.name($0) < Apps.name($1) }
     }
 
+    private var sites: [String] {
+        settings.prefs.personalization.toneBySite.keys.sorted()
+    }
+
+    @State private var newSite = ""
+    @State private var newSiteTone = ""
+
+    private func addSite() {
+        guard let host = Personalization.host(newSite), settings.prefs.personalization.toneBySite[host] == nil
+        else { return }
+        settings.prefs.personalization.toneBySite[host] = newSiteTone
+        newSite = ""
+        newSiteTone = ""
+    }
+
     private func tone(_ bundleID: String) -> Binding<String> {
         Binding(get: { settings.prefs.personalization.toneByApp[bundleID] ?? "" },
                 set: { settings.prefs.personalization.toneByApp[bundleID] = $0 })
+    }
+
+    private func siteTone(_ host: String) -> Binding<String> {
+        Binding(get: { settings.prefs.personalization.toneBySite[host] ?? "" },
+                set: { settings.prefs.personalization.toneBySite[host] = $0 })
     }
 
     private func addApp() {

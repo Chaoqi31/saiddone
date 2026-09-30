@@ -153,7 +153,7 @@ public struct Personalization: Codable, Equatable, Sendable {
     }
 
     /// "https://Gist.GitHub.com/x/y?q=1" → "gist.github.com"; nil when there is no host.
-    static func host(_ site: String?) -> String? {
+    public static func host(_ site: String?) -> String? {
         guard let site, let url = URL(string: site), let raw = url.host(percentEncoded: false)?.lowercased() else { return nil }
         return raw
     }
