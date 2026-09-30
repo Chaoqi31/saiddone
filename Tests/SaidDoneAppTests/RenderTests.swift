@@ -81,6 +81,15 @@ struct RenderTests {
         root.answers.close()
     }
 
+    /// The engines pane is the longest and scrolls out of the main-window render; give it the height to show all
+    /// of it, web search section included.
+    @Test(arguments: ["en", "zh-Hans"])
+    func enginesPaneFullHeight(_ language: String) throws {
+        use(language)
+        root.navigation.pane = .engines
+        try render(MainView(root: root), "engines-full-\(language)", CGSize(width: 900, height: 1_100))
+    }
+
     private func use(_ language: String) {
         Localization.install("en")
         ForwardingBundle.target = Bundle(url: Self.resources.appending(path: "\(language).lproj"))
