@@ -24,3 +24,27 @@ struct ASRCleanupTests {
         #expect((ASRCleanup.strip("谢谢你帮我看这个问题")) == "谢谢你帮我看这个问题")
     }
 }
+
+struct ASRCleanupPropertyTests {
+    @Test(arguments: Array(0..<40))
+    func strippingIsIdempotent(seed: UInt64) {
+        var state = seed &+ 0x9E3779B97F4A7C15
+        func next() -> UInt64 {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return state
+        }
+        let fragments = ["嗯那个", "我觉得", "那个", "hello", "world", "，", "。", " ", "谢谢大家", "订阅",
+                         "请订阅频道", "感谢观看", "amazing", "视频", "結尾", "字幕 by", "3:2:1", "\n", "比如"]
+        for _ in 0..<200 {
+            let text = (0..<(Int(next() % 12) + 1)).map { _ in fragments[Int(next() % UInt64(fragments.count))] }
+                .joined()
+            let once = ASRCleanup.strip(text)
+            let twice = ASRCleanup.strip(once)
+            if once != twice {
+                #expect(Bool(false), "seed \(seed): \"\(text)\" → \"\(once)\" → \"\(twice)\"")
+                return
+            }
+        }
+        #expect(Bool(true))
+    }
+}
