@@ -28,6 +28,24 @@ struct PreferencesTests {
         #expect(Preferences.decode(Data()) == Preferences())
     }
 
+    /// A damaged settings file must never crash or hang the app, whatever bytes it holds.
+    @Test func arbitraryBytesNeverCrashTheDecoder() {
+        var generator = SystemRandomNumberGenerator()
+        for _ in 0..<500 {
+            let count = Int.random(in: 0...2048, using: &generator)
+            let data = Data((0..<count).map { _ in UInt8.random(in: .min ... .max, using: &generator) })
+            _ = Preferences.decode(data)
+        }
+        for _ in 0..<200 {
+            // Valid JSON, hostile shapes: deep nesting, wrong types, empty containers.
+            let shapes: [String] = [
+                #"{""#, "[]", #"{""a"": [[[[[1]]]]]}"#, #"{"shortcuts": 3}"#, #"{"personalization": {"toneBySite": [1]}}"#,
+                #"{"translationTarget": "\#u{10FFFF}"}"#, #"{"proxy": {"host": 1, "port": "x"}}"#,
+            ]
+            _ = Preferences.decode(Data(shapes.randomElement()!.utf8))
+        }
+    }
+
     @Test func autoDetectSurvivesAsAValue() throws {
         var prefs = Preferences()
         prefs.spokenLanguage = .detect
