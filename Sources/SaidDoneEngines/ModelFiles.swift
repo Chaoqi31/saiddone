@@ -40,19 +40,25 @@ public struct ModelFiles: Sendable {
             try Task.checkCancellation()
             try Data().write(to: marker(model))
             progress(1)
-        } catch let error as DownloadError {
+        } catch {
+            let failure = Self.map(error)
             // The mirror sometimes answers file HEADs without the size and location the Hub client needs, which
-            // fails before a byte moves. Direct Hugging Face works then, so try it before giving up.
-            if case let .failed(text) = error, mirror, text.contains("metadata") {
+            // fails mid-download and leaves partial files the direct path then chokes on too. Wipe the folder and
+            // start over from Hugging Face itself.
+            if case let .failed(text) = failure, mirror, text.contains("metadata") {
+                try? remove(model)
                 return try await download(model, mirror: false, progress: progress)
             }
-            throw error
-        } catch is CancellationError {
-            throw .cancelled
-        } catch let error as URLError {
-            throw error.code == .cancelled ? .cancelled : .offline
-        } catch {
-            throw Task.isCancelled ? .cancelled : .failed(error.localizedDescription)
+            throw failure
+        }
+    }
+
+    private static func map(_ error: Error) -> DownloadError {
+        switch error {
+        case let error as DownloadError: error
+        case is CancellationError: .cancelled
+        case let error as URLError: error.code == .cancelled ? .cancelled : .offline
+        default: Task.isCancelled ? .cancelled : .failed(error.localizedDescription)
         }
     }
 

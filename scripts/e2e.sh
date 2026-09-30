@@ -4,20 +4,34 @@
 #
 #   scripts/e2e.sh                                          # on-device Whisper + DeepSeek (SAIDDONE_KEY_DEEPSEEK)
 #   scripts/e2e.sh --speech whisper:compact --ai ollama:qwen3   # any `saiddone-cli run` options
+#   scripts/e2e.sh --stub                                   # no cloud key needed: AI and search answered by scripts/stub-cloud.py
 #
 # Needs the Tingting and Samantha voices (System Settings → Accessibility → Spoken Content) and, for on-device
 # speech, a downloaded model: `swift run saiddone-cli download whisper`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+if [[ "${1:-}" == "--stub" ]]; then
+  shift
+  python3 scripts/stub-cloud.py 8765 2>/tmp/saiddone-stub.log &
+  STUB=$!
+  set -- --speech whisper --ai "http://127.0.0.1:8765/v1#stub" --search http://127.0.0.1:8765/v1/search "$@"
+fi
+
 CLIPS="$(mktemp -d)"
-trap 'rm -rf "$CLIPS"' EXIT
+trap 'rm -rf "$CLIPS"; [[ -n "${STUB:-}" ]] && kill $STUB 2>/dev/null' EXIT
 say -v Tingting -o "$CLIPS/list.aiff" "嗯，我今天要做的事情，首先修复登录页面的 bug，然后写单元测试，最后把新版本部署到生产环境。"
-say -v Tingting -o "$CLIPS/meeting.aiff" "那个，我们明天下午三点开会，讨论一下 API 的设计，呃，不对，改成四点吧。"
+say -v Tingting -o "$CLIPS/ask.aiff" "搜一下 Swift 最新版本"
 say -v Samantha -o "$CLIPS/english.aiff" "Um, so I think we should, like, move the meeting to Friday. Actually no, let's do Monday morning instead."
 
 swift build --product saiddone-cli
 for clip in "$CLIPS"/*.aiff; do
   echo "== $(basename "$clip" .aiff)"
-  .build/debug/saiddone-cli run "$clip" --terms "API,bug" "$@" || true
+  mode="dictate"
+  language="zh"
+  case "$(basename "$clip")" in
+    ask.aiff) mode="ask" ;;
+    english.aiff) language="en" ;;
+  esac
+  .build/debug/saiddone-cli run "$clip" --mode "$mode" --language "$language" --terms "API,bug" "$@" || true
 done
