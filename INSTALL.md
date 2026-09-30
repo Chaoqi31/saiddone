@@ -51,6 +51,12 @@ Click into any text field in any app, then:
 
 Tap a shortcut to talk hands-free and tap it again to finish, or hold it while you talk and let go. Press `Esc` to cancel.
 
+Ask can also search the web: paste a free [Tavily](https://app.tavily.com) key under **Settings → Speech & AI → Web search for Ask**, and questions that need today's information get answered from real pages, with sources. Saying "search X on YouTube" (or Baidu, GitHub, …) still opens that site; without a key, everything works exactly as before.
+
+## Per-app and per-site tone
+
+**Settings → Personalization** sets a default tone, a different tone for chosen apps, and — for Safari and Chrome-family browsers — a tone per website (say, technical on `github.com`, casual elsewhere). A site rule covers its subdomains and wins over the app's own rule.
+
 ## Download models from mainland China
 
 If a download stalls, open **Settings → Speech & AI**, turn on **Download models through hf-mirror.com**, and click **Download** again. To send cloud requests through your VPN app, turn on **Use a proxy for cloud services** and enter its host and port, such as `127.0.0.1` and `7890`.

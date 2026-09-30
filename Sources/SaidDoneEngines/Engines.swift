@@ -38,10 +38,13 @@ public struct AISetup: Hashable, Sendable {
 public struct SearchSetup: Hashable, Sendable {
     public let key: String
     public let proxy: Proxy?
+    /// A different endpoint for tests and self-hosting; nil = Tavily itself.
+    public let endpoint: URL?
 
-    public init(key: String, proxy: Proxy?) {
+    public init(key: String, proxy: Proxy?, endpoint: URL? = nil) {
         self.key = key
         self.proxy = proxy
+        self.endpoint = endpoint
     }
 }
 
@@ -90,7 +93,8 @@ public actor Engines {
     public func pipeline(for setup: EngineSetup) -> Pipeline {
         var search: any SearchEngine = NoSearch()
         if let configured = setup.search {
-            search = TavilySearch(key: configured.key, session: session(configured.proxy))
+            search = TavilySearch(key: configured.key, session: session(configured.proxy),
+                                  endpoint: configured.endpoint ?? TavilySearch.endpoint)
         }
         return Pipeline(transcriber: transcriber(setup.speech), chat: chatModel(setup.ai), search: search)
     }
