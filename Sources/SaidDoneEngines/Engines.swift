@@ -34,19 +34,34 @@ public struct AISetup: Hashable, Sendable {
     }
 }
 
+/// Web search for Ask answers. Empty key = not set up, and the pipeline runs without it.
+public struct SearchSetup: Hashable, Sendable {
+    public let key: String
+    public let proxy: Proxy?
+
+    public init(key: String, proxy: Proxy?) {
+        self.key = key
+        self.proxy = proxy
+    }
+}
+
 public struct EngineSetup: Hashable, Sendable {
     public var speech: SpeechSetup
     public var ai: AISetup
+    public var search: SearchSetup?
 
-    public init(speech: SpeechSetup, ai: AISetup) {
+    public init(speech: SpeechSetup, ai: AISetup, search: SearchSetup? = nil) {
         self.speech = speech
         self.ai = ai
+        self.search = search
     }
 
     /// `key` returns the stored credential for a vendor, "" when there is none.
     public init(_ prefs: Preferences, key: (VendorID) -> String) {
         speech = SpeechSetup(prefs.speech, key: prefs.speech.vendor.map(key) ?? "", proxy: prefs.proxy)
         ai = AISetup(prefs.ai, key: prefs.ai.vendor.map(key) ?? "", proxy: prefs.proxy)
+        let tavily = key(.tavily)
+        if !tavily.isEmpty { search = SearchSetup(key: tavily, proxy: prefs.proxy) }
     }
 }
 
@@ -73,7 +88,11 @@ public actor Engines {
     }
 
     public func pipeline(for setup: EngineSetup) -> Pipeline {
-        Pipeline(transcriber: transcriber(setup.speech), chat: chatModel(setup.ai))
+        var search: any SearchEngine = NoSearch()
+        if let configured = setup.search {
+            search = TavilySearch(key: configured.key, session: session(configured.proxy))
+        }
+        return Pipeline(transcriber: transcriber(setup.speech), chat: chatModel(setup.ai), search: search)
     }
 
     /// Loads on-device models. Awaited before a job runs, so loading never counts against the AI time budget.

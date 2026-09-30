@@ -20,6 +20,7 @@ struct EnginesPane: View {
             }
             SpeechSection(root: root)
             AISection(root: root)
+            WebSearchSection(vault: root.vault)
             NetworkSection(settings: settings)
         }
         .formStyle(.grouped)
@@ -163,6 +164,23 @@ struct AISection: View {
             if case let .cloud(endpoint) = root.settings.prefs.ai { endpoint } else { CloudPreset.deepseek.defaultEndpoint }
         } set: {
             root.settings.prefs.ai = .cloud($0)
+        }
+    }
+}
+
+// MARK: - Web search
+
+/// Optional. With a Tavily key, Ask answers questions that need live information from real pages, with sources.
+private struct WebSearchSection: View {
+    let vault: Vault
+
+    var body: some View {
+        Section {
+            KeyField(vault: vault, vendor: .tavily, required: false, keyURL: URL(string: "https://app.tavily.com/home"))
+        } header: {
+            Text(tr("Web search for Ask"))
+        } footer: {
+            Text(tr("Optional. A Tavily key lets Ask answer questions about today's world from real pages, with sources. Without it, Ask answers from the AI's own knowledge."))
         }
     }
 }

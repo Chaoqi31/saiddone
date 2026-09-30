@@ -78,6 +78,7 @@ public struct VendorID: RawRepresentable, Codable, Hashable, Sendable, Expressib
     public init(stringLiteral value: String) { self.rawValue = value }
 
     public static let volcengine: VendorID = "volcengine"
+    public static let tavily: VendorID = "tavily"
     public static let customChat: VendorID = "custom-chat"
     public static let customSpeech: VendorID = "custom-speech"
 }

@@ -262,6 +262,8 @@
 "For example: github.com" = "例如：github.com";
 "For example: technical" = "例如：技术化";
 "Applies while you dictate into that site in your browser. Covers its subdomains too." = "在浏览器里对该网站听写时生效，子域名同样适用。";
+"Web search for Ask" = "随便问的网页搜索";
+"Optional. A Tavily key lets Ask answer questions about today's world from real pages, with sources. Without it, Ask answers from the AI's own knowledge." = "可选。填入 Tavily 密钥后，「随便问」能基于真实网页回答时效性问题并附来源；不填则由 AI 用自身知识回答。";
 "Tone in specific apps" = "特定 App 中的语气";
 "For example, formal in Mail and casual in Messages." = "例如，在“邮件”中正式，在“信息”中随意。";
 

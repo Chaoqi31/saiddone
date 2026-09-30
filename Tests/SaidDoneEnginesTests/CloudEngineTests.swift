@@ -154,3 +154,30 @@ final class Counter: @unchecked Sendable {
     private var value = 0
     func next() -> Int { lock.withLock { value += 1; return value } }
 }
+
+struct TavilySearchTests {
+    @Test func searchPostsTheQueryAndReadsTheResults() async throws {
+        let server = StubServer { received in
+            received.json["query"] as? String == "swift 6.2 release"
+                ? .json(["results": [["title": "Swift 6.2", "url": "https://swift.org", "content": "Released."]]])
+                : .http(500)
+        }
+        let engine = TavilySearch(key: "tv-1", session: server.session, endpoint: server.baseURL)
+        let hits = try await engine.search("swift 6.2 release")
+        #expect(hits == [SearchHit(title: "Swift 6.2", url: "https://swift.org", snippet: "Released.")])
+        #expect(server.received.first?.request.value(forHTTPHeaderField: "Authorization") == "Bearer tv-1")
+        #expect(server.received.first?.json["max_results"] as? Int == 5)
+    }
+
+    @Test func aBadPayloadIsABadResponse() async {
+        let server = StubServer { _ in .http(200) }
+        #expect(await failure { _ = try await TavilySearch(key: "k", session: server.session, endpoint: server.baseURL).search("q") }
+                == .badResponse)
+    }
+
+    @Test func anUnauthorizedKeyMapsToUnauthorized() async {
+        let server = StubServer { _ in .http(401) }
+        #expect(await failure { _ = try await TavilySearch(key: "k", session: server.session, endpoint: server.baseURL).search("q") }
+                == .unauthorized)
+    }
+}
