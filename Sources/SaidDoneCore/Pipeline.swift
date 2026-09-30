@@ -103,7 +103,7 @@ public enum Output: Equatable, Sendable {
 }
 
 public enum Stage: String, Codable, Equatable, Sendable {
-    case preparing, transcribing, polishing, translating, answering
+    case preparing, transcribing, polishing, translating, searching, answering
 }
 
 public struct PipelineResult: Equatable, Sendable {
@@ -212,7 +212,10 @@ public struct Pipeline: Sendable {
                 // request to go there; that stays below, as does the fallback when search finds nothing.
                 let query = AskIntent.parse(transcript).flatMap { $0.site == nil ? $0.query : nil }
                     ?? (SearchGate.needsLiveInfo(transcript) ? transcript : nil)
-                if let query { hits = await Self.webHits(query, via: search) ?? [] }
+                if let query {
+                    report(.searching)
+                    hits = await Self.webHits(query, via: search) ?? []
+                }
             }
             if selection.isEmpty, hits.isEmpty, let intent = AskIntent.parse(transcript) {
                 return result(.open(intent.url))

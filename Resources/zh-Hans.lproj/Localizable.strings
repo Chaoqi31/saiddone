@@ -266,6 +266,7 @@
 "Optional. A Tavily key lets Ask answer questions about today's world from real pages, with sources. Without it, Ask answers from the AI's own knowledge." = "可选。填入 Tavily 密钥后，「随便问」能基于真实网页回答时效性问题并附来源；不填则由 AI 用自身知识回答。";
 "Version %@ is available" = "新版本 %@ 可用";
 "Check for updates" = "检查更新";
+"Searching the web…" = "正在搜索网页…";
 "A daily, data-free version check with GitHub. Turn it off and a fully local SaidDone reaches no one." = "每天向 GitHub 查询一次新版本，不发送任何数据。关闭后，完全本地的 SaidDone 不再与任何服务器通信。";
 "Tone in specific apps" = "特定 App 中的语气";
 "For example, formal in Mail and casual in Messages." = "例如，在“邮件”中正式，在“信息”中随意。";

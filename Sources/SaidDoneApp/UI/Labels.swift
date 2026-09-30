@@ -38,6 +38,7 @@ extension Stage {
         case .transcribing: tr("Transcribing…")
         case .polishing: tr("Polishing…")
         case .translating: tr("Translating…")
+        case .searching: tr("Searching the web…")
         case .answering: tr("Thinking…")
         }
     }
