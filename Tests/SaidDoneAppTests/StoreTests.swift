@@ -258,3 +258,72 @@ struct InserterTests {
         #expect(restored?.data(forType: .tiff) == Data([1, 2, 3]))
     }
 }
+
+/// Random store interleavings: opens, closes, retries, recoveries and prunes in any order. Whatever happens,
+/// the page stays newest-first with no duplicates, and a closed entry keeps the outcome it was closed with.
+/// Seeded, so a failure replays.
+struct HistoryStorePropertyTests {
+    private struct LCG: RandomNumberGenerator {
+        var state: UInt64
+        init(seed: UInt64) { state = seed &* 6364136223846793005 &+ 1442695040888963407 }
+        mutating func next() -> UInt64 {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return state
+        }
+    }
+
+    @Test(arguments: Array(0..<12))
+    func randomOperationsKeepTheStoreConsistent(seed: UInt64) async throws {
+        var rng = LCG(seed: seed &+ 1)
+        let store = HistoryStore(folder: try temporaryDirectory())
+        var next = 0
+        var expected: [JobID: (transcript: String?, outcome: Outcome)] = [:]
+        var violation: String?
+
+        for step in 0..<120 {
+            switch rng.next() % 6 {
+            case 0:
+                next += 1
+                let job = entry(.now.addingTimeInterval(Double(next)), request: .dictate)
+                await store.open(job, audio: speech(seconds: 0.2))
+                expected[job.id] = (nil, .pending)
+            case 1:
+                if let id = expected.randomElement(using: &rng)?.key, expected[id]?.outcome == .pending {
+                    await store.close(id, transcript: "note \(id)",
+                                      outcome: .delivered("Note.", .inserted), retention: .forever)
+                    expected[id] = ("note \(id)", .delivered("Note.", .inserted))
+                }
+            case 2:
+                if let id = expected.randomElement(using: &rng)?.key, expected[id]?.outcome == .failed(.interrupted) {
+                    _ = await store.reopen(id)
+                    expected[id] = (expected[id]?.transcript, .pending)
+                }
+            case 3:
+                _ = await store.page(HistoryQuery())
+            case 4:
+                if rng.next() % 5 == 0 {
+                    await store.deleteAll()
+                    expected.removeAll()
+                }
+            default:
+                await store.prune(.day)
+            }
+
+            let page = await store.page(HistoryQuery(limit: 500))
+            let ids = page.map(\.id)
+            if Set(ids).count != ids.count { violation = "duplicate rows \(ids)" }
+            let created = page.map(\.created)
+            if zip(created, created.dropFirst()).contains(where: { $0 < $1 }) { violation = "not newest-first" }
+            for row in page {
+                if let want = expected[row.id], want.outcome != .pending, row.outcome != want.outcome {
+                    violation = "row \(row.id) is \(row.outcome), closed as \(want.outcome)"
+                }
+            }
+            if let violation {
+                #expect(Bool(false), "seed \(seed) step \(step): \(violation)")
+                return
+            }
+        }
+        #expect(Bool(true))
+    }
+}
