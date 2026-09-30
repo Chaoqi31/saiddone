@@ -128,17 +128,43 @@ public struct Personalization: Codable, Equatable, Sendable {
     public var defaultTone = ""
     /// Bundle identifier → tone.
     public var toneByApp: [String: String] = [:]
+    /// Site host ("github.com") → tone. A rule also covers its subdomains, so a browser tab on
+    /// gist.github.com matches "github.com"; the longest matching host wins.
+    public var toneBySite: [String: String] = [:]
 
-    public init(profile: String = "", defaultTone: String = "", toneByApp: [String: String] = [:]) {
+    public init(profile: String = "", defaultTone: String = "", toneByApp: [String: String] = [:],
+                toneBySite: [String: String] = [:]) {
         self.profile = profile
         self.defaultTone = defaultTone
         self.toneByApp = toneByApp
+        self.toneBySite = toneBySite
     }
 
-    public func tone(for app: String?) -> String? {
-        let tone = app.flatMap { toneByApp[$0] } ?? defaultTone
-        let trimmed = tone.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// The tab's site is the most specific, then the app, then the default tone.
+    public func tone(for app: String?, site: String? = nil) -> String? {
+        if let host = Self.host(site), let tone = toneBySite.hostTone(for: host) { return nonEmpty(tone) }
+        if let app, let tone = toneByApp[app] { return nonEmpty(tone) }
+        return nonEmpty(defaultTone)
+    }
+
+    private func nonEmpty(_ tone: String?) -> String? {
+        let trimmed = tone?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// "https://Gist.GitHub.com/x/y?q=1" → "gist.github.com"; nil when there is no host.
+    static func host(_ site: String?) -> String? {
+        guard let site, let url = URL(string: site), let raw = url.host(percentEncoded: false)?.lowercased() else { return nil }
+        return raw
+    }
+}
+
+extension Dictionary where Key == String, Value == String {
+    /// Exact host, else any key the host is a subdomain of. Longest key wins, so "github.com" beats "com".
+    func hostTone(for host: String) -> String? {
+        if let exact = self[host] { return exact }
+        let inherited = keys.filter { host.hasSuffix(".\($0)") }
+        return inherited.max { $0.count < $1.count }.flatMap { self[$0] }
     }
 }
 

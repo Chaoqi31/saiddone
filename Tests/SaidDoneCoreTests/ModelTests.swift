@@ -44,6 +44,25 @@ struct PreferencesTests {
         #expect(Personalization().tone(for: nil) == nil)
     }
 
+    @Test func siteToneBeatsAppToneBeatsDefault() {
+        let p = Personalization(defaultTone: "neutral", toneByApp: ["com.google.Chrome": "casual"],
+                                toneBySite: ["github.com": "technical"])
+        #expect(p.tone(for: "com.google.Chrome", site: "https://github.com/Chaoqi31/saiddone") == "technical")
+        #expect(p.tone(for: "com.google.Chrome", site: "https://mail.google.com") == "casual")
+        #expect(p.tone(for: "com.google.Chrome", site: nil) == "casual")
+        #expect(p.tone(for: nil, site: "https://github.com") == "technical")
+    }
+
+    @Test func siteToneCoversSubdomainsAndLongestHostWins() {
+        let p = Personalization(toneBySite: ["github.com": "technical", "gist.github.com": "brief"])
+        #expect(p.tone(for: nil, site: "https://gist.github.com/x") == "brief")
+        #expect(p.tone(for: nil, site: "https://Gist.GitHub.COM/x?q=1") == "brief")
+        #expect(p.tone(for: nil, site: "https://raw.githubusercontent.com/x") == nil)
+        #expect(p.tone(for: nil, site: "github.com.evil.example") == nil)
+        #expect(p.tone(for: nil, site: "not a url") == nil)
+        #expect(p.tone(for: nil, site: "file:///tmp") == nil)
+    }
+
     @Test func aNewInstallStartsFromTheSystemLanguageAndRegion() {
         let chinese = Preferences.firstRun(languages: ["zh-Hans-CN", "en-CN"], region: "CN")
         #expect(chinese.spokenLanguage == .fixed(.chinese))
