@@ -75,3 +75,30 @@ struct DictationFlowTests {
         }
     }
 }
+
+extension DictationFlowTests {
+    /// Retry runs the saved audio through the real pipeline again. No model is installed in the test folder, so
+    /// the rerun fails with modelMissing and the entry closes as failed again — no microphone involved.
+    @Test func retryingASavedEntryRerunsItAndClosesWithAFailure() async throws {
+        let folder = try temporaryFolder()
+        let history = HistoryStore(folder: folder.appending(path: "history"))
+        let dictation = makeDictation(folder: folder)
+        let job = entry()
+        await history.open(job, audio: speech())
+        await history.close(job.id, transcript: nil, outcome: .failed(.offline), retention: .forever)
+
+        dictation.retry(job.id)
+        await settled()
+
+        let row = await history.entry(job.id)
+        #expect(row?.outcome == .failed(.modelMissing))
+        #expect(dictation.phase == .idle)
+    }
+
+    private func entry() -> HistoryEntry {
+        HistoryEntry(id: UUID(), created: .now, request: .dictate, app: "com.apple.TextEdit", audioSeconds: 1,
+                     hasAudio: true)
+    }
+
+    private func speech() -> AudioSamples { AudioSamples(samples: [Float](repeating: 0.1, count: 16_000)) }
+}
