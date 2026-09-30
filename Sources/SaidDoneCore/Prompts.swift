@@ -284,7 +284,8 @@ public enum Translate {
 
 /// Ask Anything: edit the selection, or answer.
 public enum Ask {
-    public static func prompt(request: String, selection: String, _ context: PromptContext) -> Prompt {
+    public static func prompt(request: String, selection: String, _ context: PromptContext,
+                              results: [SearchHit] = []) -> Prompt {
         var system = context.prefix + """
         你是 SaidDone 的「随便问」助手，用户用语音向你提出请求（请求已转写，可能含口语和误听）。
         - 回复的第一行只能是 "EDIT:" 或 "ANSWER:"，从第二行开始写正文。
@@ -293,8 +294,19 @@ public enum Ask {
         - 正文使用用户请求所用的语言；中文用简体。不要解释格式，不要复述请求，不要加引号或 markdown 代码块。
         """
         if selection.isEmpty { system += "\n- 本次没有 <selection>。" }
+        if !results.isEmpty {
+            system += """
+
+            - 已提供 <search_results>（实时网页搜索结果）。优先依据它们回答；结果里没有的，用你已知的补充并注明。
+            - 正文末尾空一行写 "Sources:"，之后每行一个用到的来源，格式为 [标题](URL)。
+            """
+        }
         var user = "<request>\n\(request)\n</request>"
         if !selection.isEmpty { user += "\n\n<selection>\n\(selection)\n</selection>" }
+        if !results.isEmpty {
+            let pages = results.map { "- [\($0.title)](\($0.url))\n  \($0.snippet)" }.joined(separator: "\n")
+            user += "\n\n<search_results>\n\(pages)\n</search_results>"
+        }
         return Prompt(system: system, user: user,
                       maxOutputTokens: max(2048, Prompt.budget(for: selection)))
     }
@@ -313,7 +325,8 @@ public enum Ask {
 }
 
 /// A spoken web search ("search swift actors on YouTube", "在百度上搜一下天气"), answered by opening the results page
-/// instead of asking a model.
+/// instead of asking a model. `site` is nil when the user asked to search without naming where; the caller decides
+/// whether to answer inline from real results or fall back to opening a results page.
 public struct AskIntent: Equatable, Sendable {
     public enum Site: String, CaseIterable, Sendable {
         case google, youtube, bing, baidu, bilibili, github, amazon
@@ -334,8 +347,9 @@ public struct AskIntent: Equatable, Sendable {
     }
 
     public var query: String
-    public var site: Site
-    public var url: URL { site.url(query) }
+    public var site: Site?
+    /// Where the results page opens when nothing better happens. Google for an unnamed site.
+    public var url: URL { (site ?? .google).url(query) }
 
     private static let siteNames: [(pattern: String, site: Site)] = [
         ("google|谷歌|古歌", .google), ("youtube|you tube|油管", .youtube), ("bing|必应", .bing),
@@ -361,16 +375,32 @@ public struct AskIntent: Equatable, Sendable {
                   let queryRange = Range(match.range(at: queryGroup), in: text) else { continue }
             let query = text[queryRange].trimmingCharacters(in: .whitespacesAndNewlines)
             guard !query.isEmpty else { continue }
-            var site = Site.google
+            var site: Site?
             if let siteGroup, let siteRange = Range(match.range(at: siteGroup), in: text) {
                 let name = text[siteRange].lowercased()
                 site = siteNames.first { entry in
                     entry.pattern.split(separator: "|").contains { name == $0.lowercased() }
-                }?.site ?? .google
+                }?.site
             }
             return AskIntent(query: query, site: site)
         }
         return nil
+    }
+}
+
+/// Questions whose answer is newer than the model's training. Word heuristics; a miss only means the model
+/// answers from what it knows, so they err toward recall.
+public enum SearchGate {
+    private static let pattern = [
+        "最新", "最近", "今天", "今天.*\\?|今天.*？|今天.*吗|今天.*呢", "现在", "目前", "今年", "新闻",
+        "股价", "汇率", "天气", "发布了", "上线了", "直播",
+        "latest", "newest", "current(ly)?", "today('s)?", "this (week|month|year|quarter)",
+        "recent(ly)?", "news", "stock price", "weather", "who won", "what time is it", "score",
+    ].joined(separator: "|")
+    private static let regex = try! NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+
+    public static func needsLiveInfo(_ request: String) -> Bool {
+        regex.firstMatch(in: request, range: NSRange(request.startIndex..., in: request)) != nil
     }
 }
 

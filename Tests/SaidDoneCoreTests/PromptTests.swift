@@ -59,6 +59,21 @@ struct PromptTests {
         #expect(prompt.system.contains("Japanese"))
         #expect(prompt.user.hasSuffix("Output only the final Japanese translation."))
     }
+
+    @Test func askPromptWithResultsAsksForCitations() {
+        let prompt = Ask.prompt(request: "今天的新闻", selection: "", .none,
+                                results: [SearchHit(title: "Morning Report", url: "https://example.com/news",
+                                                    snippet: "Things happened today.")])
+        #expect(prompt.user.contains("<search_results>"))
+        #expect(prompt.user.contains("[Morning Report](https://example.com/news)"))
+        #expect(prompt.system.contains("Sources:"))
+    }
+
+    @Test func askPromptWithoutResultsStaysPlain() {
+        let prompt = Ask.prompt(request: "什么是二分查找", selection: "", .none)
+        #expect(!prompt.user.contains("<search_results>"))
+        #expect(!prompt.system.contains("Sources:"))
+    }
 }
 
 struct AskIntentTests {
@@ -68,15 +83,40 @@ struct AskIntentTests {
         ("google best ramen in tokyo", "best ramen in tokyo", .google),
         ("在百度上搜一下今天的天气", "今天的天气", .baidu),
         ("帮我在B站搜索 SwiftUI 教程", "SwiftUI 教程", .bilibili),
-        ("搜一下 苹果发布会", "苹果发布会", .google),
     ])
     func recognizesExplicitSearches(request: String, query: String, site: AskIntent.Site) {
         #expect(AskIntent.parse(request) == AskIntent(query: query, site: site))
+    }
+
+    @Test func aSearchWithoutASiteNamesNoSite() {
+        let intent = AskIntent.parse("搜一下 苹果发布会")
+        #expect(intent?.query == "苹果发布会")
+        #expect(intent?.site == nil)
+        #expect(intent?.url.absoluteString.contains("google.com/search") == true)
     }
 
     @Test func questionsGoToTheModel() {
         #expect(AskIntent.parse("what is the capital of France") == nil)
         #expect(AskIntent.parse("帮我写一封邮件") == nil)
         #expect(AskIntent.parse("how do I search in vim") == nil)
+    }
+}
+
+struct SearchGateTests {
+    @Test(arguments: [
+        "今天上海天气怎么样", "最新的 Swift 版本是什么", "现在美元汇率多少", "苹果发布会新闻",
+        "what's the latest version of swift", "who won the game today", "current stock price of apple",
+        "what's the weather in tokyo",
+    ])
+    func liveQuestionsPassTheGate(_ request: String) {
+        #expect(SearchGate.needsLiveInfo(request))
+    }
+
+    @Test(arguments: [
+        "什么是冒泡排序", "帮我解释一下 SwiftUI 的 state", "what is the capital of France",
+        "write a haiku about the sea", "怎么在 vim 里搜索",
+    ])
+    func timelessQuestionsDoNot(_ request: String) {
+        #expect(!SearchGate.needsLiveInfo(request))
     }
 }

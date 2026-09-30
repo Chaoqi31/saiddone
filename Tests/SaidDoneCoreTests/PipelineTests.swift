@@ -33,13 +33,29 @@ private final class ScriptedChat: ChatModel, @unchecked Sendable {
     }
 }
 
+/// Search results from a script; records every query.
+private final class ScriptedSearch: SearchEngine, @unchecked Sendable {
+    private let lock = NSLock()
+    private var results: Result<[SearchHit], EngineError>?
+    private(set) var queries: [String] = []
+
+    init(_ results: Result<[SearchHit], EngineError>?) { self.results = results }
+
+    func search(_ query: String) async throws(EngineError) -> [SearchHit] {
+        lock.withLock { queries.append(query) }
+        guard let results else { return [] }
+        return try results.get()
+    }
+}
+
 private let speech = AudioSamples(samples: [Float](repeating: 0.2, count: 16_000))
 
 private func run(heard: String, replies: [Result<String, EngineError>], _ request: Request = .dictate,
-                 context: JobContext = JobContext(), budget: Duration? = nil) async
+                 context: JobContext = JobContext(), budget: Duration? = nil,
+                 search: any SearchEngine = NoSearch()) async
 -> (Result<PipelineResult, PipelineFailure>, ScriptedChat) {
     let chat = ScriptedChat(replies)
-    let pipeline = Pipeline(transcriber: StubTranscriber(result: .success(heard)), chat: chat)
+    let pipeline = Pipeline(transcriber: StubTranscriber(result: .success(heard)), chat: chat, search: search)
     do throws(PipelineFailure) {
         return (.success(try await pipeline.run(speech, request, context, budget: budget)), chat)
     } catch {
@@ -138,6 +154,45 @@ struct PipelineTests {
         let (result, chat) = await run(heard: "search swift actors on YouTube", replies: [], .ask(selection: ""))
         #expect(try result.get().output == .open(URL(string: "https://www.youtube.com/results?search_query=swift%20actors")!))
         #expect(chat.prompts.isEmpty)
+    }
+
+    @Test func anUnnamedSearchIsAnsweredInlineFromRealResults() async throws {
+        let hits = [SearchHit(title: "Swift 6.2 released", url: "https://swift.org/blog/", snippet: "Swift 6.2 is out.")]
+        let (result, chat) = await run(heard: "搜一下 swift 最新版本", replies: [.success("ANSWER:\nSwift 6.2。\n\nSources:\n[Swift 6.2 released](https://swift.org/blog/)")],
+                                       .ask(selection: ""), search: ScriptedSearch(.success(hits)))
+        #expect(try result.get().output == .answer("Swift 6.2。\n\nSources:\n[Swift 6.2 released](https://swift.org/blog/)"))
+        #expect(chat.prompts.first?.user.contains("<search_results>") == true)
+    }
+
+    @Test func aNamedSiteStillOpensEvenWithSearchSetUp() async throws {
+        let search = ScriptedSearch(.success([SearchHit(title: "t", url: "https://x.example", snippet: "s")]))
+        let (result, chat) = await run(heard: "在B站搜索 SwiftUI 教程", replies: [], .ask(selection: ""), search: search)
+        #expect(try result.get().output == .open(URL(string: "https://search.bilibili.com/all?keyword=SwiftUI%20%E6%95%99%E7%A8%8B")!))
+        #expect(chat.prompts.isEmpty && search.queries.isEmpty)
+    }
+
+    @Test func searchFailureFallsBackToOpeningTheResultsPage() async throws {
+        let (result, chat) = await run(heard: "搜一下 苹果发布会", replies: [], .ask(selection: ""),
+                                       search: ScriptedSearch(.failure(.offline)))
+        #expect(try result.get().output == .open(URL(string: "https://www.google.com/search?q=%E8%8B%B9%E6%9E%9C%E5%8F%91%E5%B8%83%E4%BC%9A")!))
+        #expect(chat.prompts.isEmpty)
+    }
+
+    @Test func aLiveQuestionWithoutASpokenSearchIsAugmentedToo() async throws {
+        let hits = [SearchHit(title: "Weather", url: "https://weather.example", snippet: "Sunny, 22C today.")]
+        let (result, chat) = await run(heard: "今天上海天气怎么样", replies: [.success("ANSWER:\n晴，22 度。")],
+                                       .ask(selection: ""), search: ScriptedSearch(.success(hits)))
+        #expect(try result.get().output == .answer("晴，22 度。"))
+        #expect(chat.prompts.first?.user.contains("weather.example") == true)
+    }
+
+    @Test func aTimelessQuestionSearchesNothing() async throws {
+        let search = ScriptedSearch(nil)
+        let (result, chat) = await run(heard: "什么是冒泡排序", replies: [.success("ANSWER:\n一种排序算法。")],
+                                       .ask(selection: ""), search: search)
+        #expect(try result.get().output == .answer("一种排序算法。"))
+        #expect(search.queries.isEmpty)
+        #expect(chat.prompts.first?.user.contains("<search_results>") != true)
     }
 
     @Test func askEditsTheSelectionOnlyWhenTheModelSaysEdit() async throws {

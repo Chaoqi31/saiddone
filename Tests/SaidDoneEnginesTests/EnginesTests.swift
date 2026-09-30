@@ -61,12 +61,14 @@ struct EnginesTests {
         let engines = Engines(files: ModelFiles(root: try temporaryDirectory()))
         let first = await engines.pipeline(for: setup(.whisper(.largeV3Turbo), deepseek, key: "k1"))
         let newKey = await engines.pipeline(for: setup(.whisper(.largeV3Turbo), deepseek, key: "k2"))
-        #expect(first.transcriber as AnyObject === newKey.transcriber as AnyObject, "a new AI key keeps the speech model")
-        #expect(first.chat as AnyObject !== newKey.chat as AnyObject)
-
         let newSpeech = await engines.pipeline(for: setup(.whisper(.largeV3TurboCompact), deepseek, key: "k2"))
-        #expect(newKey.chat as AnyObject === newSpeech.chat as AnyObject)
-        #expect(newKey.transcriber as AnyObject !== newSpeech.transcriber as AnyObject)
+        let ids = (first: ObjectIdentifier(first.transcriber as AnyObject), newKeyT: ObjectIdentifier(newKey.transcriber as AnyObject),
+                   newKeyC: ObjectIdentifier(newKey.chat as AnyObject), newSpeechC: ObjectIdentifier(newSpeech.chat as AnyObject),
+                   newSpeechT: ObjectIdentifier(newSpeech.transcriber as AnyObject))
+        #expect(ids.first == ids.newKeyT, "a new AI key keeps the speech model")
+        #expect(ids.newKeyC != ids.newKeyT)
+        #expect(ids.newKeyC == ids.newSpeechC)
+        #expect(ids.newKeyT != ids.newSpeechT)
     }
 
     @Test func localSetupsIgnoreKeysAndProxies() {

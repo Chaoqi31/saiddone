@@ -43,6 +43,32 @@ public protocol ChatModel: Sendable {
     func reply(to prompt: Prompt) async throws(EngineError) -> String
 }
 
+/// One page a web search returned.
+public struct SearchHit: Equatable, Sendable {
+    public let title: String
+    public let url: String
+    public let snippet: String
+
+    public init(title: String, url: String, snippet: String) {
+        self.title = title
+        self.url = url
+        self.snippet = snippet
+    }
+}
+
+/// Live web search behind the Ask mode's live-information gate. Engines map every failure to `EngineError`;
+/// a failed search just means the answer comes without fresh sources.
+public protocol SearchEngine: Sendable {
+    func search(_ query: String) async throws(EngineError) -> [SearchHit]
+}
+
+/// The search that never runs: a pipeline without web search set up. Finding nothing is the same as having no
+/// engine, so the callers fall back identically.
+public struct NoSearch: SearchEngine {
+    public init() {}
+    public func search(_ query: String) async throws(EngineError) -> [SearchHit] { [] }
+}
+
 public enum EngineError: Error, Equatable, Sendable {
     case offline
     case unauthorized
@@ -129,10 +155,15 @@ public enum Budget {
 public struct Pipeline: Sendable {
     public let transcriber: any Transcriber
     public let chat: any ChatModel
+    /// The engine whose results Ask answers cite when they need live information. `NoSearch` when web search
+    /// is not set up. Kept non-optional: an optional existential field crashed at destroy time on the Command
+    /// Line Tools toolchain.
+    public let search: any SearchEngine
 
-    public init(transcriber: any Transcriber, chat: any ChatModel) {
+    public init(transcriber: any Transcriber, chat: any ChatModel, search: any SearchEngine = NoSearch()) {
         self.transcriber = transcriber
         self.chat = chat
+        self.search = search
     }
 
     public func run(_ audio: AudioSamples, _ request: Request, _ context: JobContext, budget: Duration?,
@@ -175,9 +206,19 @@ public struct Pipeline: Sendable {
             prompt = Translate.prompt(transcript, to: target, prompts)
             parse = { Self.output(Translate.parse($0, source: transcript)) }
         case let .ask(selection):
-            if selection.isEmpty, let intent = AskIntent.parse(transcript) { return result(.open(intent.url)) }
+            var hits: [SearchHit] = []
+            if selection.isEmpty {
+                // A search that names no site can be answered inline from fresh results. A named site is a
+                // request to go there; that stays below, as does the fallback when search finds nothing.
+                let query = AskIntent.parse(transcript).flatMap { $0.site == nil ? $0.query : nil }
+                    ?? (SearchGate.needsLiveInfo(transcript) ? transcript : nil)
+                if let query { hits = await Self.webHits(query, via: search) ?? [] }
+            }
+            if selection.isEmpty, hits.isEmpty, let intent = AskIntent.parse(transcript) {
+                return result(.open(intent.url))
+            }
             stage = .answering
-            prompt = Ask.prompt(request: transcript, selection: selection, prompts)
+            prompt = Ask.prompt(request: transcript, selection: selection, prompts, results: hits)
             parse = { Ask.parse($0, selection: selection) }
         }
 
@@ -205,6 +246,18 @@ public struct Pipeline: Sendable {
         case .nothingSaid: .nothing(.nothingSaid)
         case .empty: nil
         }
+    }
+
+    /// Search hits for an answer, or nil when the engine fails, times out, or finds nothing: the caller then
+    /// falls back to opening the results page or answering from the model's own knowledge.
+    private static func webHits(_ query: String, via engine: any SearchEngine) async -> [SearchHit]? {
+        let operation: @Sendable () async -> [SearchHit]? = {
+            do {
+                let hits = try await engine.search(query)
+                return hits.isEmpty ? nil : hits
+            } catch { return nil }
+        }
+        return await Deadline.race(.seconds(5), operation) ?? nil
     }
 
     /// nil = the budget ran out first. The losing side is cancelled; engine work that ignores cancellation
