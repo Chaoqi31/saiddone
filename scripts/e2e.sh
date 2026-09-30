@@ -25,6 +25,14 @@ say -v Tingting -o "$CLIPS/ask.aiff" "搜一下 Swift 最新版本"
 say -v Samantha -o "$CLIPS/english.aiff" "Um, so I think we should, like, move the meeting to Friday. Actually no, let's do Monday morning instead."
 
 swift build --product saiddone-cli
+# Argument smoke: bad engine specs must be rejected with a message, not a crash.
+rejection="$(.build/debug/saiddone-cli run /dev/null --speech nonsense 2>&1 || true)"
+if grep -q "Unknown vendor" <<<"$rejection"; then
+  echo "cli: rejects a bad speech spec"
+else
+  echo "cli: FAIL — a bad speech spec was not rejected" >&2
+  exit 1
+fi
 for clip in "$CLIPS"/*.aiff; do
   echo "== $(basename "$clip" .aiff)"
   mode="dictate"

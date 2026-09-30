@@ -39,11 +39,12 @@ struct Run: AsyncParsableCommand {
     @Option(help: "Dictionary terms: Term or Term=misheard|misheard, comma separated.") var terms = ""
 
     func run() async throws {
-        let samples = try AudioCodec.read(URL(fileURLWithPath: audio))
+        // Arguments are parsed before the audio is read, so a bad spec fails with its own message.
         let proxy = try proxy.map(parseProxy)
         let speechEngine = try parseSpeech(speech)
         let aiEngine = try parseAI(ai)
         let searchSetup = try search.flatMap(parseSearch)
+        let samples = try AudioCodec.read(URL(fileURLWithPath: audio))
         let setup = EngineSetup(speech: SpeechSetup(speechEngine, key: key(speechEngine.vendor), proxy: proxy),
                                 ai: AISetup(aiEngine, key: key(aiEngine.vendor), proxy: proxy),
                                 search: searchSetup)
@@ -111,7 +112,8 @@ struct ListModels: AsyncParsableCommand {
     @Option(help: "host:port") var proxy: String?
 
     func run() async throws {
-        let endpoint = try parseEndpoint(self.endpoint + "#", presets: CloudPreset.chat + CloudPreset.speech)
+        let endpoint = try parseEndpoint(self.endpoint + "#", presets: CloudPreset.chat + CloudPreset.speech,
+                                         custom: .customChat)
         for name in try await Engines().models(at: endpoint, key: key(endpoint.vendor), proxy: try proxy.map(parseProxy)) {
             print(name)
         }
@@ -132,13 +134,13 @@ private func parseSpeech(_ spec: String) throws -> SpeechEngine {    let (name, 
     case "volcengine":
         return .volcengine(appID: argument ?? "")
     default:
-        return .cloud(try parseEndpoint(spec, presets: CloudPreset.speech))
+        return .cloud(try parseEndpoint(spec, presets: CloudPreset.speech, custom: .customSpeech))
     }
 }
 
 private func parseAI(_ spec: String) throws -> AIEngine {
     let (name, argument) = split(spec)
-    guard name == "qwen" else { return .cloud(try parseEndpoint(spec, presets: CloudPreset.chat)) }
+    guard name == "qwen" else { return .cloud(try parseEndpoint(spec, presets: CloudPreset.chat, custom: .customChat)) }
     switch argument ?? "4b" {
     case "4b": return .qwen(.qwen3_4B)
     case "1.7b": return .qwen(.qwen3_1_7B)
@@ -148,9 +150,9 @@ private func parseAI(_ spec: String) throws -> AIEngine {
 }
 
 /// `<vendor>:<model>` for a preset, `<base URL>#<model>` for anything else.
-private func parseEndpoint(_ spec: String, presets: [CloudPreset]) throws -> CloudEndpoint {
+private func parseEndpoint(_ spec: String, presets: [CloudPreset], custom: VendorID) throws -> CloudEndpoint {
     if spec.hasPrefix("http"), let hash = spec.lastIndex(of: "#"), let url = URL(string: String(spec[..<hash])) {
-        return CloudEndpoint(vendor: .customChat, baseURL: url, model: String(spec[spec.index(after: hash)...]))
+        return CloudEndpoint(vendor: custom, baseURL: url, model: String(spec[spec.index(after: hash)...]))
     }
     let (vendor, model) = split(spec.replacingOccurrences(of: "#", with: ""))
     guard let preset = presets.first(where: { $0.id.rawValue == vendor }) else {
