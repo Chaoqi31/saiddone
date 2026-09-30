@@ -50,6 +50,18 @@ struct RenderTests {
         }
     }
 
+    /// Every pane once in dark appearance, where a stray hard-coded color would vanish into the background.
+    @Test(arguments: ["en", "zh-Hans"])
+    func mainWindowDark(_ language: String) throws {
+        use(language)
+        NSApplication.shared.appearance = NSAppearance(named: .darkAqua)
+        defer { NSApplication.shared.appearance = nil }
+        for pane in Pane.allCases {
+            root.navigation.pane = pane
+            try render(MainView(root: root), "dark-\(pane.rawValue)-\(language)", CGSize(width: 900, height: 640))
+        }
+    }
+
     @Test(arguments: ["en", "zh-Hans"])
     func onboarding(_ language: String) throws {
         use(language)
