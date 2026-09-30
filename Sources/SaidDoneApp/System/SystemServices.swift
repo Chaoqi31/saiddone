@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import CoreAudio
 import Observation
 import ServiceManagement
@@ -44,6 +45,39 @@ struct MuteToken {
         var address = muteAddress
         var value: UInt32 = muted ? 1 : 0
         return AudioObjectSetPropertyData(device, &address, 0, nil, UInt32(MemoryLayout<UInt32>.size), &value) == noErr
+    }
+}
+
+// MARK: - Browser tab site
+
+/// The frontmost browser tab's address, for site tone rules. Chromium browsers publish it as AXURL on the
+/// window; Safari as AXDocument. Firefox exposes neither, so it stays out of the list on purpose.
+@MainActor
+enum BrowserSite {
+    private static let readers = [
+        "com.apple.Safari", "com.google.Chrome", "com.microsoft.edgemac", "com.brave.Browser",
+        "company.thebrowser.Browser", "com.operasoftware.Opera", "com.vivaldi.Vivaldi", "org.chromium.Chromium",
+    ]
+
+    /// The page URL, or nil when the frontmost app is not a supported browser (or Accessibility is off).
+    static func url(frontmost bundleID: String?) -> String? {
+        guard let bundleID, readers.contains(bundleID), AXIsProcessTrusted(),
+              let focused = Inserter.focusedElement() else { return nil }
+        var element = focused
+        for _ in 0..<3 {  // up to the window: the focused element can be deep in the page
+            if let url = Inserter.string(element, kAXURLAttribute as String), url.hasPrefix("http") { return url }
+            if let document = Inserter.string(element, "AXDocument"), document.hasPrefix("http") { return document }
+            guard let window = Self.value(element, kAXWindowAttribute as String) else { return nil }
+            element = window
+        }
+        return nil
+    }
+
+    private static func value(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
+        var value: AnyObject?
+        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
+              let value else { return nil }
+        return (value as! AXUIElement)
     }
 }
 

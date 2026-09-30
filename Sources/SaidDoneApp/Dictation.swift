@@ -61,6 +61,8 @@ final class Dictation {
         let request: Request
         /// The app the recording was made in; the result is pasted only if it is still frontmost.
         let app: String?
+        /// The browser tab's address when the recording was made in one, for site tone rules.
+        let site: String?
     }
 
     private let settings: SettingsStore
@@ -104,11 +106,13 @@ final class Dictation {
     func dismissNotice() { notice = nil }
 
     /// Runs a History entry again with today's engines. The result is pasted only if its app is still frontmost,
-    /// otherwise copied.
+    /// otherwise copied. The tone is picked from the tab that is frontmost now, not the one back then.
     func retry(_ id: JobID) {
         Task {
             guard let (entry, audio) = await history.reopen(id) else { return show(.retryUnavailable) }
-            jobs[id] = Job(audio: audio, request: entry.request, app: entry.app)
+            let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            jobs[id] = Job(audio: audio, request: entry.request, app: entry.app,
+                           site: entry.app == app ? BrowserSite.url(frontmost: app) : nil)
             raise(.retry(id))
         }
     }
@@ -189,6 +193,7 @@ final class Dictation {
         let audio = recorder.stop()
         restoreOutput()
         let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let site = BrowserSite.url(frontmost: app)
         let pendingSelection = selection?.recording == id ? selection?.task : nil
         selection = nil
         guard !audio.isEffectivelySilent else {
@@ -210,7 +215,7 @@ final class Dictation {
                                     retention: settings.prefs.historyRetention)
                 return raise(.jobDropped(job))
             }
-            jobs[job] = Job(audio: audio, request: request, app: app)
+            jobs[job] = Job(audio: audio, request: request, app: app, site: site)
             raise(.jobReady(job))
         }
     }
@@ -228,7 +233,7 @@ final class Dictation {
         await vault.loaded()
         let setup = EngineSetup(prefs, key: vault.key)
         let context = JobContext(language: prefs.spokenLanguage.language, profile: prefs.personalization.profile,
-                                 tone: prefs.personalization.tone(for: job.app), lexicon: dictionary.lexicon)
+                                 tone: prefs.personalization.tone(for: job.app, site: job.site), lexicon: dictionary.lexicon)
         var transcript: String?
         let outcome: Outcome
         do throws(PipelineFailure) {
