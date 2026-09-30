@@ -1,5 +1,6 @@
 import Foundation
 import SaidDoneCore
+import SaidDoneEngines
 import Testing
 @testable import SaidDoneApp
 
@@ -142,5 +143,41 @@ struct SettingsStoreTests {
         #expect(vault.present == ["deepseek"])
         vault.setKey(" ", for: "deepseek")
         #expect(vault.present.isEmpty)
+    }
+}
+
+@MainActor
+struct ModelLibraryTests {
+    private func folder() throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appending(path: "SaidDoneLibraryTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    @Test func installedFollowsTheCompletionMarker() throws {
+        let root = try folder()
+        let library = ModelLibrary(files: ModelFiles(root: root))
+        #expect(library.installed.isEmpty)
+
+        let model = LocalModel.whisper(.largeV3TurboCompact)
+        let folder = ModelFiles(root: root).folder(model)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data().write(to: folder.appending(path: ".saiddone-complete"))
+        #expect(ModelLibrary(files: ModelFiles(root: root)).installed == [model])
+    }
+
+    @Test func removeDeletesTheFolderAndCancelsNothing() throws {
+        let root = try folder()
+        let model = LocalModel.qwen(.qwen3_1_7B)
+        let folder = ModelFiles(root: root).folder(model)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data().write(to: folder.appending(path: ".saiddone-complete"))
+
+        let library = ModelLibrary(files: ModelFiles(root: root))
+        library.remove(model)
+        #expect(library.installed.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: folder.path))
+        library.cancel(model)  // nothing running; a no-op
+        library.remove(model)  // and removing again is safe
     }
 }

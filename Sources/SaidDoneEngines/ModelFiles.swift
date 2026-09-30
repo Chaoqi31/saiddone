@@ -67,7 +67,7 @@ public struct ModelFiles: Sendable {
         if FileManager.default.fileExists(atPath: folder.path) { try FileManager.default.removeItem(at: folder) }
     }
 
-    func folder(_ model: LocalModel) -> URL {
+    public func folder(_ model: LocalModel) -> URL {
         switch model {
         case let .whisper(whisper):
             root.appending(path: "models/argmaxinc/whisperkit-coreml/\(whisper.rawValue)", directoryHint: .isDirectory)
