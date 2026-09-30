@@ -123,7 +123,7 @@ SAIDDONE_KEY_DEEPSEEK=sk-... swift run saiddone-cli run memo.m4a --terms "Vercel
 |---|---|
 | `scripts/test.sh` | Runs the Swift Testing suite, including with only the Command Line Tools. |
 | `SAIDDONE_UI=1 scripts/test.sh --filter RenderTests` | Draws every screen in English and Chinese to `/tmp/saiddone-render`. |
-| `scripts/e2e.sh` | Speaks three sample sentences with macOS voices and runs them through the real engines. |
+| `scripts/e2e.sh` | Speaks four sample sentences with macOS voices and runs every request mode through the real engines. `--stub` needs no cloud key. |
 | `scripts/bundle.sh [debug]` | Builds `dist/SaidDone.app`. |
 | `scripts/release.sh` | Builds `dist/SaidDone.dmg`, ad-hoc signed. |
 | `scripts/notarize.sh` | Builds a notarized DMG with a Developer ID. |
