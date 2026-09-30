@@ -276,3 +276,68 @@ struct ShortcutsTests {
         #expect(try JSONDecoder().decode(Shortcuts.self, from: data) == .default)
     }
 }
+
+/// Random raw-input streams against the recognizer's invariants: every gesture id is pressed once, retargeted
+/// zero or more times while live, and released at most once, always after its press. Seeded, so a failure
+/// replays. The Keyboard harness above drives the clock the way the real tap host would.
+struct ShortcutRecognizerPropertyTests {
+    private struct LCG: RandomNumberGenerator {
+        var state: UInt64
+        init(seed: UInt64) { state = seed &* 6364136223846793005 &+ 1442695040888963407 }
+        mutating func next() -> UInt64 {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return state
+        }
+    }
+
+    @Test(arguments: Array(0..<40))
+    func randomInputKeepsGesturesPaired(seed: UInt64) {
+        var rng = LCG(seed: seed &+ 1)
+        var kb = Keyboard()
+        let modifiers: [ModifierKey] = [.fn, .rightCommand, .rightOption, .rightControl, .rightShift]
+        let keyCodes = [2, 51, 123, 63]  // bound combo, delete, arrow, fn
+        var pressedIds: Set<GestureID> = []
+        var releasedIds: Set<GestureID> = []
+        var openIds: Set<GestureID> = []
+        var violation: String?
+
+        for step in 0..<250 {
+            kb.escapeIsLive = rng.next() % 4 == 0
+            switch rng.next() % 8 {
+            case 0:
+                let held = Set(modifiers.filter { _ in rng.next() % 2 == 0 })
+                kb.send(.modifiers(held: held, flags: []))
+            case 1: kb.send(.keyDown(KeyCode(UInt16(keyCodes[Int(rng.next() % 4)])), flags: [], isRepeat: rng.next() % 3 == 0))
+            case 2: kb.send(.keyUp(KeyCode(UInt16(keyCodes[Int(rng.next() % 4)]))))
+            case 3: kb.send(.mouseDown(rng.next() % 2 == 0 ? 2 : Int(rng.next() % 6 + 3)))
+            case 4: kb.send(.mouseUp(rng.next() % 2 == 0 ? 2 : Int(rng.next() % 6 + 3)))
+            case 5: kb.send(.keyDown(KeyCode(53), flags: [], isRepeat: false))  // Esc
+            case 6: kb.wait(.milliseconds(Double(rng.next() % 300)))
+            default: kb.send(.modifiers(held: [], flags: []))
+            }
+
+            for gesture in kb.gestures {
+                switch gesture {
+                case let .pressed(_, id):
+                    if pressedIds.contains(id) { violation = "id \(id) pressed twice" }
+                    pressedIds.insert(id)
+                    openIds.insert(id)
+                case let .retargeted(_, id):
+                    if !openIds.contains(id) { violation = "id \(id) retargeted while not live" }
+                case let .released(_, id, _):
+                    if !openIds.contains(id) { violation = "id \(id) released while not live" }
+                    if releasedIds.contains(id) { violation = "id \(id) released twice" }
+                    releasedIds.insert(id)
+                    openIds.remove(id)
+                case .aborted, .escape: break
+                }
+            }
+            kb.gestures = []
+            if let violation {
+                #expect(Bool(false), "seed \(seed) step \(step): \(violation)")
+                return
+            }
+        }
+        #expect(Bool(true))
+    }
+}
