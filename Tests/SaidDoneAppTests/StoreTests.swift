@@ -218,3 +218,43 @@ struct AnswerPanelTests {
         #expect(!panel.isVisible)
     }
 }
+
+/// Same trust gate: without Accessibility nothing is ever typed into other apps, and reading a selection must not
+/// leak the clipboard as if it were selected text.
+@Suite(.enabled(if: !AXIsProcessTrusted()))
+@MainActor
+struct InserterTests {
+    @Test func pastingWithoutAccessibilityLeavesTheTextOnTheClipboard() {
+        NSPasteboard.general.clearContents()
+        let result = Inserter().paste("pasted text")
+        #expect(result == .copied)
+        #expect(NSPasteboard.general.string(forType: .string) == "pasted text")
+    }
+
+    @Test func readingASelectionWithoutAccessibilityReturnsNothing() async {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString("clipboard content", forType: .string)
+        let selected = await Inserter().selectedText()
+        #expect(selected.isEmpty, "the clipboard must never pass for a selection")
+        #expect(NSPasteboard.general.string(forType: .string) == "clipboard content")
+    }
+
+    @Test func aSnapshotRestoresEveryTypeOfEveryItem() {
+        let pasteboard = NSPasteboard.general
+        let item = NSPasteboardItem()
+        item.setString("hello", forType: .string)
+        item.setString("public.rtf", forType: .rtf)
+        item.setData(Data([1, 2, 3]), forType: .tiff)
+        pasteboard.clearContents()
+        pasteboard.writeObjects([item])
+        let snapshot = PasteboardSnapshot(pasteboard)
+
+        pasteboard.clearContents()
+        pasteboard.setString("replaced", forType: .string)
+        snapshot.restore(to: pasteboard)
+        let restored = pasteboard.pasteboardItems?.first
+        #expect(restored?.string(forType: .string) == "hello")
+        #expect(restored?.string(forType: .rtf) == "public.rtf")
+        #expect(restored?.data(forType: .tiff) == Data([1, 2, 3]))
+    }
+}
