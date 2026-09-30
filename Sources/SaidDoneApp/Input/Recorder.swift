@@ -116,7 +116,10 @@ final class Recorder {
         capture.reset(format: format)
         input.removeTap(onBus: 0)
         // About 40 ms per buffer at 48 kHz: the meter follows syllables, not stale peaks.
-        input.installTap(onBus: 0, bufferSize: 2048, format: format) { buffer, _ in capture.append(buffer) }
+        // The handler must be a method reference, not a closure: a closure formed here inherits
+        // MainActor isolation, and AVAudioEngine invokes taps on its own queue, tripping the
+        // runtime executor assert and crashing on the first buffer of every recording.
+        input.installTap(onBus: 0, bufferSize: 2048, format: format, block: capture.tap)
     }
 
     private func restartAfterRouteChange() {
@@ -258,6 +261,10 @@ private final class Capture: @unchecked Sendable {
         }
         if let level { onLevel(level) }
     }
+
+    /// The audio thread's tap entry point. Nonisolated by construction, so calling it from AVAudioEngine's queue
+    /// carries no isolation check.
+    func tap(_ buffer: AVAudioPCMBuffer, _ time: AVAudioTime) { append(buffer) }
 
     func take() -> [Float] { lock.withLock { samples } }
 }
