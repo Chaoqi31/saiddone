@@ -9,6 +9,7 @@
 
 ## Fixed
 
+- A concurrency assert in the microphone tap that could quit local 2.0.0-development builds on the first audio buffer of a recording.
 - A microphone that disappears mid-recording (AirPods into the case, a USB interface unplugged) now ends the recording with the speech already captured, instead of silently recording nothing until you stop.
 - Model downloads through hf-mirror.com that fail on missing file metadata now fall back to Hugging Face directly, so the first-run download works in mainland-China networks.
 - `saiddone-cli` reports an unknown `--speech` or `--ai` vendor by name instead of an audio error, and a custom speech endpoint reads the right key.
