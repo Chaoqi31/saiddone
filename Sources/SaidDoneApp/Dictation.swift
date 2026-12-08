@@ -19,6 +19,7 @@ enum Notice: Equatable {
     var lasts: Duration {
         switch self {
         case .failed, .setupNeeded: .seconds(10)
+        case .learned: .seconds(5)
         default: .seconds(3)
         }
     }
@@ -50,11 +51,19 @@ final class Dictation {
     @ObservationIgnored private var cancelled: Set<JobID> = []
     @ObservationIgnored private var running: (id: JobID, task: Task<Void, Never>)?
     @ObservationIgnored private var selection: (recording: RecordingID, task: Task<String, Never>)?
+    @ObservationIgnored private var longestRecordingTask: Task<Void, Never>?
+    @ObservationIgnored private var muteTask: Task<Void, Never>?
     @ObservationIgnored private var mute: MuteToken?
     @ObservationIgnored private var inbox: [SessionEvent] = []
     @ObservationIgnored private var draining = false
     @ObservationIgnored private var noticeGeneration = 0
     @ObservationIgnored private var corrections: CorrectionWatcher?
+    @ObservationIgnored private var lastLearnedUndo: LearnedUndo?
+
+    private struct LearnedUndo {
+        let addedIDs: [Term.ID]
+        let previousMisheard: [Term.ID: [String]]
+    }
 
     private struct Job {
         let audio: AudioSamples
@@ -63,6 +72,8 @@ final class Dictation {
         let app: String?
         /// The browser tab's address when the recording was made in one, for site tone rules.
         let site: String?
+        /// Parallel M4A encode task, awaited before `history.close` so retention/retry see final `hasAudio`.
+        let audioSave: Task<Void, Never>?
     }
 
     private let settings: SettingsStore
@@ -87,6 +98,7 @@ final class Dictation {
         self.answers = answers
         self.setup = setup
         corrections = CorrectionWatcher { [weak self] in self?.learn($0) }
+        answers.onCopiedFallback = { [weak self] in self?.show(.copied) }
     }
 
     /// The single consumer of hotkey gestures, in order.
@@ -105,6 +117,21 @@ final class Dictation {
     func cancel() { raise(.cancel) }
     func dismissNotice() { notice = nil }
 
+    /// Reverts the terms added or updated by the most recent `.learned` notice.
+    func undoLastLearned() {
+        guard let undo = lastLearnedUndo else { return }
+        lastLearnedUndo = nil
+        for id in undo.addedIDs {
+            dictionary.lexicon.remove(id)
+        }
+        for (id, previous) in undo.previousMisheard {
+            if let index = dictionary.lexicon.terms.firstIndex(where: { $0.id == id }) {
+                dictionary.lexicon.terms[index].misheard = previous
+            }
+        }
+        if case .learned = notice { notice = nil }
+    }
+
     /// Runs a History entry again with today's engines. The result is pasted only if its app is still frontmost,
     /// otherwise copied. The tone is picked from the tab that is frontmost now, not the one back then.
     func retry(_ id: JobID) {
@@ -112,7 +139,8 @@ final class Dictation {
             guard let (entry, audio) = await history.reopen(id) else { return show(.retryUnavailable) }
             let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
             jobs[id] = Job(audio: audio, request: entry.request, app: entry.app,
-                           site: entry.app == app ? BrowserSite.url(frontmost: app) : nil)
+                           site: entry.app == app ? BrowserSite.url(frontmost: app) : nil,
+                           audioSave: nil)
             raise(.retry(id))
         }
     }
@@ -143,6 +171,7 @@ final class Dictation {
         case let .endRecording(id, mode, job):
             end(id, mode, job)
         case let .discardRecording(id):
+            cancelRecordingTimers()
             recorder.discard()
             restoreOutput()
             if selection?.recording == id { selection?.task.cancel() }
@@ -162,14 +191,18 @@ final class Dictation {
         notice = nil
         answers.close()
         corrections?.stop()
+        // Set before the first phase publish so a stale timestamp from an earlier take never flashes.
+        recordingStarted = .now
         // A microphone that vanishes mid-recording (AirPods in the case, a USB interface unplugged) ends the
         // recording with the speech already captured.
         recorder.onCaptureLost = { [weak self] in self?.raise(.finish) }
         if mode == .ask { captureSelection(for: id) }
         // A hands-free recording the user forgot about ends by itself.
-        Task {
+        longestRecordingTask?.cancel()
+        longestRecordingTask = Task { [weak self] in
             try? await Task.sleep(for: Self.longestRecording)
-            if machine.recording?.id == id { raise(.finish) }
+            guard let self, !Task.isCancelled else { return }
+            if self.machine.recording?.id == id { self.raise(.finish) }
         }
         let setup = EngineSetup(settings.prefs, key: vault.key)
         Task { await engines.prewarm(setup) }
@@ -183,26 +216,37 @@ final class Dictation {
                 if substituted, case let .device(_, name) = choice { show(.microphoneMissing(name)) }
             } catch let error as CaptureError {
                 guard machine.recording?.id == id else { return }
+                cancelRecordingTimers()
                 raise(.captureFailed(id))
                 return show(.microphoneFailed(error))
             } catch {
                 guard machine.recording?.id == id else { return }
+                cancelRecordingTimers()
                 raise(.captureFailed(id))
                 return show(.microphoneFailed(.engineFailed))
             }
             recordingStarted = .now
-            if settings.prefs.sounds { Sounds.start.play() }
+            updatePhase()
+            let playSounds = settings.prefs.sounds
+            if playSounds { Sounds.start.play() }
             if settings.prefs.muteWhileRecording {
-                // After the start chime, which plays through the output being muted.
-                Task {
-                    try? await Task.sleep(for: .milliseconds(350))
-                    if machine.recording?.id == id, mute == nil { mute = MuteToken.muteOutput() }
+                if playSounds {
+                    // After the start chime, which plays through the output being muted.
+                    muteTask?.cancel()
+                    muteTask = Task { [weak self] in
+                        try? await Task.sleep(for: .milliseconds(350))
+                        guard let self, !Task.isCancelled else { return }
+                        if self.machine.recording?.id == id, self.mute == nil { self.mute = MuteToken.muteOutput() }
+                    }
+                } else if mute == nil {
+                    mute = MuteToken.muteOutput()
                 }
             }
         }
     }
 
     private func end(_ id: RecordingID, _ mode: Mode, _ job: JobID) {
+        cancelRecordingTimers()
         let audio = recorder.stop()
         restoreOutput()
         let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
@@ -221,15 +265,20 @@ final class Dictation {
             case .translation: .translate(to: target)
             case .ask: .ask(selection: await pendingSelection?.value ?? "")
             }
-            // Durable before any engine runs: from here on, a failure or a crash cannot lose this speech.
-            await history.open(HistoryEntry(id: job, created: .now, request: request, app: app,
-                                            audioSeconds: audio.duration, hasAudio: false), audio: audio)
+            // Write the pending SQLite row first (sub-millisecond), then encode M4A in parallel with ASR so
+            // stop-to-paste never waits on AAC encoding while keeping crash-safe history.
+            await history.openPending(HistoryEntry(id: job, created: .now, request: request, app: app,
+                                                   audioSeconds: audio.duration, hasAudio: false))
             if cancelled.remove(job) != nil {
                 await history.close(job, transcript: nil, outcome: .failed(.cancelled),
                                     retention: settings.prefs.historyRetention)
                 return raise(.jobDropped(job))
             }
-            jobs[job] = Job(audio: audio, request: request, app: app, site: site)
+            let historyStore = self.history
+            let audioSave = Task.detached(priority: .utility) {
+                await historyStore.persistAudio(audio, for: job)
+            }
+            jobs[job] = Job(audio: audio, request: request, app: app, site: site, audioSave: audioSave)
             raise(.jobReady(job))
         }
     }
@@ -274,6 +323,8 @@ final class Dictation {
                 show(.failed(error.reason, entry: id, transcript: error.transcript))
             }
         }
+        // Delivery has already completed; finish audio persistence before closing so retention & retry see hasAudio.
+        await job.audioSave?.value
         await history.close(id, transcript: transcript, outcome: outcome, retention: prefs.historyRetention)
     }
 
@@ -282,10 +333,14 @@ final class Dictation {
         case let .insert(text), let .replaceSelection(text):
             let kind: Delivery = if case .replaceSelection = output { .replacedSelection } else { .inserted }
             let sameApp = job.app == nil || NSWorkspace.shared.frontmostApplication?.bundleIdentifier == job.app
-            if sameApp, Inserter.focusedElement() != nil, inserter.paste(text) == .pasted {
-                if settings.prefs.learnFromCorrections { corrections?.watch(inserted: text) }
-                if settings.prefs.sounds { Sounds.done.play() }
-                return .delivered(text, kind)
+            if sameApp {
+                if inserter.paste(text) == .pasted {
+                    if settings.prefs.learnFromCorrections { corrections?.watch(inserted: text) }
+                    if settings.prefs.sounds { Sounds.done.play() }
+                    return .delivered(text, kind)
+                }
+                show(.copied)
+                return .delivered(text, .copied)
             }
             inserter.copy(text)
             show(.copied)
@@ -311,7 +366,16 @@ final class Dictation {
         selection = (id, Task { await inserter.selectedText() })
     }
 
+    private func cancelRecordingTimers() {
+        longestRecordingTask?.cancel()
+        longestRecordingTask = nil
+        muteTask?.cancel()
+        muteTask = nil
+    }
+
     private func restoreOutput() {
+        muteTask?.cancel()
+        muteTask = nil
         mute?.restore()
         mute = nil
     }
@@ -336,9 +400,21 @@ final class Dictation {
         waiting = max(0, machine.jobs.count - 1)
     }
 
-    private func learn(_ corrections: [Correction]) {
+    func learn(_ corrections: [Correction]) {
+        let before = Dictionary(uniqueKeysWithValues: dictionary.lexicon.terms.map { ($0.id, $0) })
         let learned = dictionary.lexicon.learn(corrections, at: .now)
-        if !learned.isEmpty { show(.learned(learned.map(\.text))) }
+        guard !learned.isEmpty else { return }
+        var addedIDs: [Term.ID] = []
+        var previousMisheard: [Term.ID: [String]] = [:]
+        for term in learned {
+            if let existing = before[term.id] {
+                previousMisheard[term.id] = existing.misheard
+            } else {
+                addedIDs.append(term.id)
+            }
+        }
+        lastLearnedUndo = LearnedUndo(addedIDs: addedIDs, previousMisheard: previousMisheard)
+        show(.learned(learned.map(\.text)))
     }
 
     private func show(_ notice: Notice) {
@@ -361,24 +437,48 @@ final class AnswerPanel {
     }
 
     private(set) var current: Answer?
+    private(set) var copied = false
     var isVisible: Bool { current != nil }
 
+    /// Called when `insert()` falls back to clipboard copy instead of pasting into a live text field.
+    @ObservationIgnored var onCopiedFallback: (() -> Void)?
     @ObservationIgnored private let inserter: Inserter
+    @ObservationIgnored private var copiedResetTask: Task<Void, Never>?
 
     init(inserter: Inserter) { self.inserter = inserter }
 
-    func show(question: String, answer: String) { current = Answer(question: question, text: answer) }
-    func close() { current = nil }
+    func show(question: String, answer: String) {
+        copiedResetTask?.cancel()
+        copied = false
+        current = Answer(question: question, text: answer)
+    }
+
+    func close() {
+        copiedResetTask?.cancel()
+        copied = false
+        current = nil
+    }
 
     func copy() {
         guard let current else { return }
         inserter.copy(current.text)
+        copied = true
+        copiedResetTask?.cancel()
+        copiedResetTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(1_500))
+            guard let self, !Task.isCancelled else { return }
+            self.copied = false
+        }
     }
 
-    /// Pastes into the frontmost app. The panel doesn't activate SaidDone, so that is still the user's app.
-    func insert() {
-        guard let current else { return }
-        _ = inserter.paste(current.text)
+    /// Pastes into the frontmost app. When pasting degrades to clipboard copy, surfaces clear feedback via
+    /// `onCopiedFallback` instead of silently closing.
+    @discardableResult
+    func insert() -> Inserter.Result? {
+        guard let current else { return nil }
+        let result = inserter.paste(current.text)
         close()
+        if result == .copied { onCopiedFallback?() }
+        return result
     }
 }

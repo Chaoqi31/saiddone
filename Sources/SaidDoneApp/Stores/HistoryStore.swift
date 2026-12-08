@@ -31,6 +31,35 @@ actor HistoryStore {
         save(entry)
     }
 
+    /// Inserts the pending SQLite row immediately so ASR can start while M4A encoding runs concurrently.
+    func openPending(_ entry: HistoryEntry) {
+        save(entry)
+    }
+
+    /// Encodes the recording to M4A off-actor and atomically attaches it to the pending or closed row.
+    nonisolated func persistAudio(_ samples: AudioSamples, for id: JobID) async {
+        let target = audioURL(id)
+        let temp = target.deletingLastPathComponent().appending(path: "\(id.uuidString).tmp.m4a")
+        do {
+            try AudioCodec.write(samples, to: temp)
+            try? FileManager.default.removeItem(at: target)
+            try FileManager.default.moveItem(at: temp, to: target)
+            await markAudioSaved(id)
+        } catch {
+            try? FileManager.default.removeItem(at: temp)
+            log.error("history: audio encode failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private func markAudioSaved(_ id: JobID) {
+        guard var current = entry(id) else {
+            try? FileManager.default.removeItem(at: audioURL(id))
+            return
+        }
+        current.hasAudio = true
+        save(current)
+    }
+
     /// Records how a job ended. A missing row (History was cleared mid-job) stays missing.
     func close(_ id: JobID, transcript: String?, outcome: Outcome, retention: Retention, now: Date = .now) {
         guard var entry = entry(id) else { return }
@@ -99,7 +128,15 @@ actor HistoryStore {
 
     func delete(_ ids: [JobID]) {
         guard !ids.isEmpty else { return }
-        for id in ids { run("DELETE FROM entry WHERE id = ?", [.text(id.uuidString)]) }
+        do {
+            try database?.transaction {
+                for id in ids {
+                    try database?.execute("DELETE FROM entry WHERE id = ?", [.text(id.uuidString)])
+                }
+            }
+        } catch {
+            log.error("history: \(String(describing: error), privacy: .public)")
+        }
         for id in ids { try? FileManager.default.removeItem(at: audioURL(id)) }
         notify.yield()
     }

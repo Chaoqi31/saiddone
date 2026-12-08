@@ -39,6 +39,7 @@ final class Database {
         let code = sqlite3_open_v2(url.path, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, nil)
         self.handle = handle
         guard code == SQLITE_OK else { throw failure(code) }
+        try execute("PRAGMA busy_timeout = 5000")
         try execute("PRAGMA journal_mode = WAL")
         try execute("PRAGMA synchronous = NORMAL")
     }
