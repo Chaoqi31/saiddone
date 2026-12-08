@@ -34,10 +34,13 @@ final class HotkeyTap {
         box = TapBox(recognizer: ShortcutRecognizer(shortcuts), gestures: continuation)
     }
 
-    /// Needs Accessibility; returns false without it. Call again once it is granted.
+    /// Needs Accessibility; returns false without it. Call again once it is granted (or re-granted after revocation).
     @discardableResult
     func start() -> Bool {
-        guard !started else { return true }
+        if started {
+            if box.isPortValid { return true }
+            stop()
+        }
         let mask = [CGEventType.flagsChanged, .keyDown, .keyUp, .otherMouseDown, .otherMouseUp]
             .reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
         guard AXIsProcessTrusted(),
@@ -46,7 +49,7 @@ final class HotkeyTap {
                                            userInfo: Unmanaged.passUnretained(box).toOpaque())
         else { return false }
         started = true
-        box.port = port
+        box.arm(port: port)
         let thread = Thread { [box] in box.run() }
         thread.name = "SaidDone hotkeys"
         thread.qualityOfService = .userInteractive
@@ -54,7 +57,14 @@ final class HotkeyTap {
         return true
     }
 
-    var isRunning: Bool { started }
+    /// Stops and invalidates the current tap so `start()` can cleanly re-arm after Accessibility is re-granted.
+    func stop() {
+        guard started else { return }
+        started = false
+        box.stop()
+    }
+
+    var isRunning: Bool { started && box.isPortValid }
 
     func update(_ shortcuts: Shortcuts) { box.update(shortcuts) }
 
@@ -96,26 +106,70 @@ final class TapBox: Sendable {
 
     let state: OSAllocatedUnfairLock<State>
     let gestures: AsyncStream<Gesture>.Continuation
-    /// Set once, before the tap thread starts; read by the callback to re-enable a timed-out tap.
-    private let portBox = OSAllocatedUnfairLock<CFMachPort?>(uncheckedState: nil)
-
-    var port: CFMachPort? {
-        get { portBox.withLockUnchecked { $0 } }
-        set { portBox.withLockUnchecked { $0 = newValue } }
+    private struct TapRuntime {
+        var port: CFMachPort?
+        var runLoop: CFRunLoop?
+        var source: CFRunLoopSource?
     }
+
+    /// Synchronizes tap lifecycle between the main actor (`start`/`stop`) and the tap thread (`run`/callback).
+    private let runtimeBox = OSAllocatedUnfairLock<TapRuntime>(uncheckedState: TapRuntime())
 
     init(recognizer: ShortcutRecognizer, gestures: AsyncStream<Gesture>.Continuation) {
         state = OSAllocatedUnfairLock(initialState: State(recognizer: recognizer))
         self.gestures = gestures
     }
 
-    /// The tap thread's body: serves the tap until the process ends.
+    var isPortValid: Bool {
+        runtimeBox.withLockUnchecked { runtime in
+            guard let port = runtime.port else { return false }
+            return CFMachPortIsValid(port)
+        }
+    }
+
+    func arm(port: CFMachPort) {
+        runtimeBox.withLockUnchecked { runtime in
+            runtime.port = port
+            runtime.runLoop = nil
+            runtime.source = nil
+        }
+    }
+
+    /// The tap thread's body: serves the tap until `stop()` tears it down or the process ends.
     func run() {
-        guard let port else { return }
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
-        CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
+        let loop = CFRunLoopGetCurrent()
+        let setup = runtimeBox.withLockUnchecked { runtime -> (CFMachPort, CFRunLoopSource)? in
+            guard let port = runtime.port, CFMachPortIsValid(port),
+                  let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
+            else { return nil }
+            runtime.runLoop = loop
+            runtime.source = source
+            return (port, source)
+        }
+        guard let (port, source) = setup else { return }
+        CFRunLoopAddSource(loop, source, .commonModes)
         CGEvent.tapEnable(tap: port, enable: true)
         CFRunLoopRun()
+    }
+
+    func stop() {
+        let runtime = runtimeBox.withLockUnchecked { current -> TapRuntime in
+            defer { current = TapRuntime() }
+            return current
+        }
+        if let port = runtime.port {
+            CGEvent.tapEnable(tap: port, enable: false)
+            CFMachPortInvalidate(port)
+        }
+        if let loop = runtime.runLoop {
+            if let source = runtime.source { CFRunLoopRemoveSource(loop, source, .commonModes) }
+            CFRunLoopStop(loop)
+        }
+        let releases = state.withLock { state in
+            state.fnDown = false
+            return state.recognizer.reset()
+        }
+        releases.forEach { gestures.yield($0) }
     }
 
     func update(_ shortcuts: Shortcuts) {
@@ -126,7 +180,8 @@ final class TapBox: Sendable {
     /// Returns true to swallow the event.
     func handle(_ type: CGEventType, _ event: CGEvent) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let port { CGEvent.tapEnable(tap: port, enable: true) }
+            let port = runtimeBox.withLockUnchecked { $0.port }
+            if let port, CFMachPortIsValid(port) { CGEvent.tapEnable(tap: port, enable: true) }
             // Key-ups may have been missed while the tap was off.
             let releases = state.withLock { state in
                 state.fnDown = false

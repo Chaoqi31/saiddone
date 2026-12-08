@@ -71,9 +71,12 @@ final class AppRoot: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
-    /// A recording in progress is dropped rather than left muting the Mac's output.
+    /// A recording in progress is dropped rather than left muting the Mac's output, and debounced saves flush cleanly.
     func applicationWillTerminate(_ notification: Notification) {
         dictation.cancel()
+        hotkeys.stop()
+        settings.flush()
+        vault.flush()
     }
 
     /// What the user does about an issue, wherever it is shown.
@@ -108,8 +111,10 @@ final class AppRoot: NSObject, NSApplicationDelegate {
 
     private func react() {
         Observe.track { self.settings.prefs.shortcuts } apply: { self.hotkeys.update($0) }
-        // The tap can only start once Accessibility is granted, which macOS doesn't announce.
-        Observe.track { self.permissions.accessibility } apply: { if $0 { self.hotkeys.start() } }
+        // The tap can only start once Accessibility is granted, and re-arms if it is revoked and re-granted.
+        Observe.track { self.permissions.accessibility } apply: { allowed in
+            if allowed { self.hotkeys.start() } else { self.hotkeys.stop() }
+        }
         // Esc is swallowed only while it cancels or closes something.
         Observe.track { self.dictation.isBusy || self.answers.isVisible } apply: { self.hotkeys.escapeIsLive = $0 }
         Observe.track { self.settings.prefs.interfaceLanguage } apply: { self.localization.apply($0) }

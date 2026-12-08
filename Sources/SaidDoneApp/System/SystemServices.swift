@@ -20,7 +20,7 @@ struct MuteToken {
     func restore() { _ = Self.setMuted(device, false) }
 
     private static let muteAddress = AudioObjectPropertyAddress(
-        mSelector: kAudioDevicePropertyMute, mScope: kAudioDevicePropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
+        mSelector: kAudioDevicePropertyMute, mScope: kAudioObjectPropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
 
     private static func defaultOutput() -> AudioDeviceID? {
         var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
@@ -50,34 +50,67 @@ struct MuteToken {
 
 // MARK: - Browser tab site
 
-/// The frontmost browser tab's address, for site tone rules. Chromium browsers publish it as AXURL on the
-/// window; Safari as AXDocument. Firefox exposes neither, so it stays out of the list on purpose.
+/// The frontmost browser tab's address, for site tone rules. Walks up `kAXParentAttribute` from the focused DOM
+/// element to `AXWebArea` (supporting both `CFURL`/`URL` and `String` values for `AXURL`), then falls back to the
+/// window's `AXDocument` / `AXURL`. Firefox exposes neither, so it stays out of the list on purpose.
 @MainActor
 enum BrowserSite {
-    private static let readers = [
+    nonisolated static let maxParentWalk = 12
+
+    private static let readers: Set<String> = [
         "com.apple.Safari", "com.google.Chrome", "com.microsoft.edgemac", "com.brave.Browser",
         "company.thebrowser.Browser", "com.operasoftware.Opera", "com.vivaldi.Vivaldi", "org.chromium.Chromium",
     ]
+
+    /// Parses an AX URL attribute value (`CFURL`, `NSURL`, `URL`, or `String`) into an `http(s)` URL string.
+    nonisolated static func httpURL(from value: Any?) -> String? {
+        guard let raw = Inserter.urlString(from: value)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              raw.hasPrefix("http://") || raw.hasPrefix("https://")
+        else { return nil }
+        return raw
+    }
+
+    /// Walks up `parent` up to `maxDepth` hops looking for an `http(s)` URL on `AXURL` or `AXDocument` (hitting
+    /// `AXWebArea` for Chromium and WebKit), then checks `window` as a final fallback.
+    nonisolated static func findURL<Node>(
+        startingAt start: Node,
+        maxDepth: Int = maxParentWalk,
+        urlValue: (Node) -> Any?,
+        documentValue: (Node) -> Any?,
+        role: (Node) -> String?,
+        parent: (Node) -> Node?,
+        window: (Node) -> Node?
+    ) -> String? {
+        var current: Node? = start
+        var hops = 0
+        while let node = current, hops <= maxDepth {
+            if let url = httpURL(from: urlValue(node)) { return url }
+            if let doc = httpURL(from: documentValue(node)) { return doc }
+            // Keep walking past an iframe AXWebArea without an http(s) URL (e.g. about:blank), up to maxDepth.
+            _ = role(node)
+            hops += 1
+            current = parent(node)
+        }
+        if let win = window(start) {
+            if let url = httpURL(from: urlValue(win)) { return url }
+            if let doc = httpURL(from: documentValue(win)) { return doc }
+        }
+        return nil
+    }
 
     /// The page URL, or nil when the frontmost app is not a supported browser (or Accessibility is off).
     static func url(frontmost bundleID: String?) -> String? {
         guard let bundleID, readers.contains(bundleID), AXIsProcessTrusted(),
               let focused = Inserter.focusedElement() else { return nil }
-        var element = focused
-        for _ in 0..<3 {  // up to the window: the focused element can be deep in the page
-            if let url = Inserter.string(element, kAXURLAttribute as String), url.hasPrefix("http") { return url }
-            if let document = Inserter.string(element, "AXDocument"), document.hasPrefix("http") { return document }
-            guard let window = Self.value(element, kAXWindowAttribute as String) else { return nil }
-            element = window
-        }
-        return nil
-    }
-
-    private static func value(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
-        var value: AnyObject?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
-              let value else { return nil }
-        return (value as! AXUIElement)
+        return findURL(
+            startingAt: focused,
+            maxDepth: maxParentWalk,
+            urlValue: { Inserter.rawAttribute($0, kAXURLAttribute as String) },
+            documentValue: { Inserter.rawAttribute($0, "AXDocument") },
+            role: { Inserter.string($0, kAXRoleAttribute as String) },
+            parent: { Inserter.elementAttribute($0, kAXParentAttribute as String) },
+            window: { Inserter.elementAttribute($0, kAXWindowAttribute as String) }
+        )
     }
 }
 
@@ -96,6 +129,24 @@ enum Sounds {
     }
 }
 
+// MARK: - Notification observer token
+
+/// Removes a `NotificationCenter` block observer automatically on `deinit` (safe under Swift 6 `nonisolated deinit`).
+final class NotificationObserverToken: @unchecked Sendable {
+    private let center: NotificationCenter
+    private let token: NSObjectProtocol
+
+    init(center: NotificationCenter = .default, name: Notification.Name, object: Any? = nil,
+         queue: OperationQueue? = .main, using block: @escaping @Sendable (Notification) -> Void) {
+        self.center = center
+        token = center.addObserver(forName: name, object: object, queue: queue, using: block)
+    }
+
+    deinit {
+        center.removeObserver(token)
+    }
+}
+
 // MARK: - Launch at login
 
 /// The system owns this setting; reading it back is the only source of truth.
@@ -104,14 +155,27 @@ final class LoginItem {
     private(set) var enabled = SMAppService.mainApp.status == .enabled
     private(set) var needsApproval = SMAppService.mainApp.status == .requiresApproval
 
+    @ObservationIgnored private var activeObserver: NotificationObserverToken?
+
+    init() {
+        activeObserver = NotificationObserverToken(name: NSApplication.didBecomeActiveNotification) { [weak self] _ in
+            Task { @MainActor in self?.refresh() }
+        }
+    }
+
+    func refresh() {
+        let status = SMAppService.mainApp.status
+        enabled = status == .enabled
+        needsApproval = status == .requiresApproval
+    }
+
     func set(_ on: Bool) {
         do {
             if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
         } catch {
             log.error("login item: \(error.localizedDescription, privacy: .public)")
         }
-        enabled = SMAppService.mainApp.status == .enabled
-        needsApproval = SMAppService.mainApp.status == .requiresApproval
+        refresh()
         if needsApproval { SMAppService.openSystemSettingsLoginItems() }
     }
 }
