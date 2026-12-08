@@ -11,24 +11,36 @@ struct VolcengineTranscriber: Transcriber {
     let key: String
     let session: URLSession
     var endpoint = VolcengineTranscriber.flash
+    var retryDelay: @Sendable (Int) -> Duration = { attempt in .milliseconds(300 * attempt * attempt) }
 
     func transcribe(_ audio: AudioSamples, hints: RecognitionHints) async throws(EngineError) -> String {
         guard !key.isEmpty else { throw .missingCredential }
-        let (data, response) = try await HTTP.send(request(audio, hints: hints), on: session)
-        switch response.value(forHTTPHeaderField: "X-Api-Status-Code") ?? "20000000" {
-        case "20000000":
-            break
-        case "20000003", "45000002":
-            return ""   // silence, or no audio at all
-        case let code:
-            let message = response.value(forHTTPHeaderField: "X-Api-Message") ?? code
-            throw code.hasPrefix("55") ? .serverBusy : .rejected(message)
+        let baseRequest = request(audio, hints: hints)
+        var attempt = 0
+        while true {
+            var current = baseRequest
+            if attempt > 0 {
+                current.setValue(UUID().uuidString, forHTTPHeaderField: "X-Api-Request-Id")
+            }
+            let (data, response) = try await HTTP.send(current, on: session)
+            switch response.value(forHTTPHeaderField: "X-Api-Status-Code") ?? "20000000" {
+            case "20000000":
+                guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let result = json["result"] as? [String: Any],
+                      let text = result["text"] as? String
+                else { throw .badResponse }
+                return text
+            case "20000003", "45000002":
+                return ""   // silence, or no audio at all
+            case let code where code.hasPrefix("55"):
+                guard attempt < 2, !Task.isCancelled else { throw .serverBusy }
+                attempt += 1
+                do { try await Task.sleep(for: retryDelay(attempt)) } catch { throw .cancelled }
+            case let code:
+                let message = response.value(forHTTPHeaderField: "X-Api-Message") ?? code
+                throw .rejected(message)
+            }
         }
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let result = json["result"] as? [String: Any],
-              let text = result["text"] as? String
-        else { throw .badResponse }
-        return text
     }
 
     func request(_ audio: AudioSamples, hints: RecognitionHints) -> URLRequest {

@@ -7,8 +7,23 @@ struct OpenAICompatible: Sendable {
     let key: String
     let session: URLSession
 
+    enum ChatOutcome: Sendable {
+        case success(String)
+        case rejected(status: Int, body: Data, error: EngineError)
+    }
+
     /// `dialect` nil sends only the model and the messages, which any compatible server accepts.
-    func chat(model: String, _ prompt: Prompt, dialect: ChatDialect?) async throws(EngineError) -> String {
+    func chat(model: String, _ prompt: Prompt, dialect: ChatDialect?,
+              includeReasoningSwitch: Bool = true) async throws(EngineError) -> String {
+        switch try await chatOutcome(model: model, prompt, dialect: dialect,
+                                     includeReasoningSwitch: includeReasoningSwitch) {
+        case let .success(text): return text
+        case let .rejected(_, _, error): throw error
+        }
+    }
+
+    func chatOutcome(model: String, _ prompt: Prompt, dialect: ChatDialect?,
+                     includeReasoningSwitch: Bool = true) async throws(EngineError) -> ChatOutcome {
         var body: [String: Any] = [
             "model": model,
             "messages": [
@@ -24,10 +39,14 @@ struct OpenAICompatible: Sendable {
                 body["max_tokens"] = prompt.maxOutputTokens
             case .thinkingOff:
                 body["max_tokens"] = prompt.maxOutputTokens
-                body["thinking"] = ["type": "disabled"]
+                if includeReasoningSwitch {
+                    body["thinking"] = ["type": "disabled"]
+                }
             case .openAI:
                 body["max_completion_tokens"] = prompt.maxOutputTokens
-                body["reasoning_effort"] = "none"
+                if includeReasoningSwitch {
+                    body["reasoning_effort"] = "none"
+                }
             }
         }
         // A short cleanup returns in a couple of seconds. 18s still covers a slow reply, and it is short enough
@@ -36,12 +55,16 @@ struct OpenAICompatible: Sendable {
         var request = request("chat/completions", method: "POST", timeout: timeout)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        let (data, _) = try await HTTP.send(request, on: session)
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let choices = json["choices"] as? [[String: Any]],
-              let message = choices.first?["message"] as? [String: Any]
-        else { throw .badResponse }
-        return message["content"] as? String ?? ""
+        switch try await HTTP.perform(request, on: session) {
+        case let .rejected(status, data, error):
+            return .rejected(status: status, body: data, error: error)
+        case let .success(data, _):
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let choices = json["choices"] as? [[String: Any]],
+                  let message = choices.first?["message"] as? [String: Any]
+            else { throw .badResponse }
+            return .success(message["content"] as? String ?? "")
+        }
     }
 
     func transcribe(model: String, audio: EncodedAudio, hints: RecognitionHints) async throws(EngineError) -> String {
@@ -78,6 +101,11 @@ struct OpenAICompatible: Sendable {
         return list.compactMap { $0["id"] as? String }.sorted()
     }
 
+    /// Lightweight connection warmup; succeeds on any 2xx response from `/models`.
+    func prime() async throws(EngineError) {
+        _ = try await HTTP.send(request("models", method: "GET", timeout: 15), on: session)
+    }
+
     private func request(_ path: String, method: String, timeout: TimeInterval) -> URLRequest {
         var request = URLRequest(url: baseURL.appending(path: path))
         request.httpMethod = method
@@ -94,13 +122,15 @@ struct EncodedAudio: Sendable {
     let mimeType: String
 }
 
-/// Chat over an OpenAI-compatible endpoint in the vendor's dialect. A request that turns reasoning off
-/// stays that way: dropping the switch is how GLM and GPT-5 start thinking. Only a dialect with no
-/// reasoning switch retries as a plain request when the server rejects the extra fields.
+/// Chat over an OpenAI-compatible endpoint in the vendor's dialect.
+/// A request that turns reasoning off only strips `reasoning_effort`/`thinking` on an HTTP 400 whose
+/// body actually references `reasoning_effort`, `reasoning`, or `thinking` (so non-reasoning models
+/// like `gpt-4o-mini` under the OpenAI preset work without silently dropping reasoning-off on GLM/GPT-5).
 actor CloudChatModel: ChatModel {
     private let transport: OpenAICompatible
     private let model: String
     private var dialect: ChatDialect?
+    private var includeReasoningSwitch = true
 
     init(transport: OpenAICompatible, model: String, dialect: ChatDialect) {
         self.transport = transport
@@ -109,17 +139,35 @@ actor CloudChatModel: ChatModel {
     }
 
     func reply(to prompt: Prompt) async throws(EngineError) -> String {
-        do {
-            return try await transport.chat(model: model, prompt, dialect: dialect)
-        } catch {
-            guard case .rejected = error, case .standard = dialect else { throw error }
-            let reply = try await transport.chat(model: model, prompt, dialect: nil)
-            dialect = nil
-            return reply
+        switch try await transport.chatOutcome(model: model, prompt, dialect: dialect,
+                                               includeReasoningSwitch: includeReasoningSwitch) {
+        case let .success(text):
+            return text
+        case let .rejected(status, body, error):
+            guard status == 400 else { throw error }
+            switch dialect {
+            case .standard:
+                let reply = try await transport.chat(model: model, prompt, dialect: nil)
+                dialect = nil
+                return reply
+            case .openAI, .thinkingOff:
+                guard includeReasoningSwitch, Self.mentionsReasoningParameter(in: body) else { throw error }
+                let reply = try await transport.chat(model: model, prompt, dialect: dialect,
+                                                     includeReasoningSwitch: false)
+                includeReasoningSwitch = false
+                return reply
+            case nil:
+                throw error
+            }
         }
     }
 
-    func models() async throws(EngineError) -> [String] { try await transport.models() }
+    static func mentionsReasoningParameter(in body: Data) -> Bool {
+        let text = String(decoding: body, as: UTF8.self).lowercased()
+        return text.contains("reasoning_effort")
+            || text.contains("reasoning")
+            || text.contains("thinking")
+    }
 }
 
 struct CloudTranscriber: Transcriber {

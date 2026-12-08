@@ -36,28 +36,71 @@ struct OpenAICompatibleTests {
         #expect(body["max_tokens"] == nil && body["thinking"] == nil)
     }
 
-    @Test func aRejectedThinkingSwitchStaysOff() async {
+    @Test func aNonReasoningRejectionOnThinkingOffKeepsThinkingOff() async {
+        let server = StubServer { received in
+            received.json["thinking"] == nil
+                ? .json(ok)
+                : .json(["error": ["message": "unsupported parameter: temperature"]], status: 400)
+        }
+        let model = chat(server, .thinkingOff)
+        #expect(await failure { _ = try await model.reply(to: prompt) } == .rejected("unsupported parameter: temperature"))
+        #expect(await failure { _ = try await model.reply(to: prompt) } == .rejected("unsupported parameter: temperature"))
+        let bodies = server.received.map(\.json)
+        #expect(bodies.count == 2, "a non-reasoning 400 must not silently drop thinking=disabled")
+        #expect((bodies[0]["thinking"] as? [String: String]) == ["type": "disabled"])
+        #expect((bodies[1]["thinking"] as? [String: String]) == ["type": "disabled"])
+    }
+
+    @Test func aThinkingSpecific400StripsOnlyThinkingAndRemembers() async throws {
         let server = StubServer { received in
             received.json["thinking"] == nil
                 ? .json(ok)
                 : .json(["error": ["message": "unknown field thinking"]], status: 400)
         }
         let model = chat(server, .thinkingOff)
-        #expect(await failure { _ = try await model.reply(to: prompt) } == .rejected("unknown field thinking"))
-        #expect(await failure { _ = try await model.reply(to: prompt) } == .rejected("unknown field thinking"))
+        #expect(try await model.reply(to: prompt) == "Hi.")
+        #expect(try await model.reply(to: prompt) == "Hi.")
         let bodies = server.received.map(\.json)
-        #expect(bodies.count == 2, "a rejection is not retried without the thinking switch")
+        #expect(bodies.count == 3)
         #expect((bodies[0]["thinking"] as? [String: String]) == ["type": "disabled"])
-        #expect((bodies[1]["thinking"] as? [String: String]) == ["type": "disabled"])
+        #expect(bodies[1]["thinking"] == nil && bodies[1]["max_tokens"] as? Int == 512 && bodies[1]["temperature"] as? Int == 0)
+        #expect(bodies[2]["thinking"] == nil && bodies[2]["max_tokens"] as? Int == 512)
     }
 
-    @Test func aRejectedReasoningSwitchStaysOff() async {
+    @Test func aRejectedReasoningSwitchStaysOffForUnrelated400() async {
         let server = StubServer { _ in .json(["error": ["message": "unsupported"]], status: 400) }
         let model = chat(server, .openAI)
         #expect(await failure { _ = try await model.reply(to: prompt) } == .rejected("unsupported"))
         let body = server.received.map(\.json)
         #expect(body.count == 1)
         #expect(body[0]["reasoning_effort"] as? String == "none")
+    }
+
+    @Test func aReasoningEffort400StripsOnlyReasoningEffortAndRemembers() async throws {
+        let server = StubServer { received in
+            received.json["reasoning_effort"] == nil
+                ? .json(ok)
+                : .json(["error": ["message": "Unsupported parameter: 'reasoning_effort' is not supported with this model."]], status: 400)
+        }
+        let model = chat(server, .openAI)
+        #expect(try await model.reply(to: prompt) == "Hi.")
+        #expect(try await model.reply(to: prompt) == "Hi.")
+        let bodies = server.received.map(\.json)
+        #expect(bodies.count == 3)
+        #expect(bodies[0]["reasoning_effort"] as? String == "none")
+        #expect(bodies[1]["reasoning_effort"] == nil
+                && bodies[1]["max_completion_tokens"] as? Int == 512
+                && bodies[1]["temperature"] as? Int == 0)
+        #expect(bodies[2]["reasoning_effort"] == nil && bodies[2]["max_completion_tokens"] as? Int == 512)
+    }
+
+    @Test func non400NeverTriggersReasoningFallback() async {
+        let server = StubServer { _ in
+            .json(["error": ["message": "model thinking-pro not found"]], status: 404)
+        }
+        let model = chat(server, .thinkingOff)
+        #expect(await failure { _ = try await model.reply(to: prompt) } == .rejected("model thinking-pro not found"))
+        #expect(server.received.count == 1)
     }
 
     @Test func aRejectedStandardRequestFallsBackToPlainAndStaysPlain() async throws {
@@ -93,6 +136,26 @@ struct OpenAICompatibleTests {
         let recovering = StubServer { [counter = Counter()] _ in counter.next() == 1 ? .failure(.networkConnectionLost) : .json(ok) }
         #expect(try await chat(recovering, .standard).reply(to: prompt) == "Hi.")
         #expect(recovering.received.count == 2)
+
+        let recoveringTimeout = StubServer { [counter = Counter()] _ in counter.next() == 1 ? .failure(.timedOut) : .json(ok) }
+        #expect(try await chat(recoveringTimeout, .standard).reply(to: prompt) == "Hi.")
+        #expect(recoveringTimeout.received.count == 2)
+    }
+
+    @Test func offlineDnsAndTlsErrorsFailFastWithoutRetrying() async {
+        let failFastCodes: [URLError.Code] = [
+            .notConnectedToInternet,
+            .cannotFindHost,
+            .cannotConnectToHost,
+            .dnsLookupFailed,
+            .secureConnectionFailed,
+            .serverCertificateUntrusted,
+        ]
+        for code in failFastCodes {
+            let server = StubServer { _ in .failure(code) }
+            #expect(await failure { _ = try await chat(server, .standard).reply(to: prompt) } == .offline)
+            #expect(server.received.count == 1, "URLError \(code.rawValue) must fail fast with 0 retries")
+        }
     }
 
     @Test func transcriptionUploadsAudioWithHints() async throws {
@@ -124,7 +187,8 @@ struct OpenAICompatibleTests {
 
 struct VolcengineTests {
     private func transcriber(appID: String, _ server: StubServer) -> VolcengineTranscriber {
-        VolcengineTranscriber(appID: appID, key: "token", session: server.session, endpoint: server.baseURL)
+        VolcengineTranscriber(appID: appID, key: "token", session: server.session, endpoint: server.baseURL,
+                              retryDelay: { _ in .milliseconds(10) })
     }
 
     private let audio = AudioSamples(samples: [Float](repeating: 0.1, count: 8_000))
@@ -158,12 +222,27 @@ struct VolcengineTests {
         let busy = StubServer { _ in .http(200, headers: ["X-Api-Status-Code": "55000031"]) }
         #expect(await failure { _ = try await transcriber(appID: "", busy).transcribe(audio, hints: RecognitionHints()) }
                 == .serverBusy)
+        #expect(busy.received.count == 3, "transient 55* status retries twice")
 
         let invalid = StubServer { _ in
             .http(200, headers: ["X-Api-Status-Code": "45000001", "X-Api-Message": "invalid audio"])
         }
         #expect(await failure { _ = try await transcriber(appID: "", invalid).transcribe(audio, hints: RecognitionHints()) }
                 == .rejected("invalid audio"))
+        #expect(invalid.received.count == 1, "non-55* rejection fails fast")
+    }
+
+    @Test func transient55StatusRecoversOnRetryWithFreshRequestID() async throws {
+        let recovering = StubServer { [counter = Counter()] _ in
+            counter.next() < 3
+                ? .http(200, headers: ["X-Api-Status-Code": "55000031"])
+                : .json(["result": ["text": "重试成功"]], headers: ["X-Api-Status-Code": "20000000"])
+        }
+        let text = try await transcriber(appID: "", recovering).transcribe(audio, hints: RecognitionHints())
+        #expect(text == "重试成功")
+        #expect(recovering.received.count == 3)
+        let requestIDs = Set(recovering.received.compactMap { $0.request.value(forHTTPHeaderField: "X-Api-Request-Id") })
+        #expect(requestIDs.count == 3)
     }
 
     @Test func aMissingKeyFailsBeforeAnyRequest() async {

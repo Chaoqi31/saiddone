@@ -27,8 +27,7 @@ actor WhisperKitTranscriber: Transcriber, LocalEngine {
             if hints.language == nil, !hints.vocabulary.isEmpty {
                 hints.language = Language(rawValue: try await kit.detectLangauge(audioArray: audio.samples).language)
             }
-            var options = DecodingOptions(language: hints.language?.rawValue, detectLanguage: hints.language == nil,
-                                          skipSpecialTokens: true, suppressBlank: true)
+            var options = Self.decodingOptions(for: audio, hints: hints)
             if let tokenizer = kit.tokenizer, let prompt = hints.prompt {
                 options.promptTokens = tokenizer.encode(text: prompt).filter { $0 < tokenizer.specialTokens.specialTokenBegin }
             }
@@ -37,6 +36,36 @@ actor WhisperKitTranscriber: Transcriber, LocalEngine {
         } catch {
             throw Task.isCancelled ? .cancelled : .badResponse
         }
+    }
+
+    static func decodingOptions(for audio: AudioSamples, hints: RecognitionHints) -> DecodingOptions {
+        DecodingOptions(
+            language: hints.language?.rawValue,
+            temperatureFallbackCount: 2,
+            detectLanguage: hints.language == nil,
+            skipSpecialTokens: true,
+            withoutTimestamps: audio.duration < 28,
+            suppressBlank: true,
+            chunkingStrategy: audio.duration > 30 ? .vad : nil
+        )
+    }
+
+    static func mapLoadError(_ error: Error) -> EngineError {
+        if error is CancellationError || Task.isCancelled { return .cancelled }
+        if let engineError = error as? EngineError { return engineError }
+        if let whisperError = error as? WhisperError {
+            switch whisperError {
+            case .modelsUnavailable, .tokenizerUnavailable:
+                return .modelMissing
+            default:
+                return .rejected("WhisperKit failed to load: \(whisperError.localizedDescription)")
+            }
+        }
+        if let cocoaError = error as? CocoaError,
+           cocoaError.code == .fileReadNoSuchFile || cocoaError.code == .fileNoSuchFile {
+            return .modelMissing
+        }
+        return .rejected("WhisperKit failed to load: \(error.localizedDescription)")
     }
 
     private func kit() async throws(EngineError) -> WhisperKit {
@@ -52,7 +81,7 @@ actor WhisperKitTranscriber: Transcriber, LocalEngine {
             return try await task.value.kit
         } catch {
             loading = nil
-            throw .modelMissing
+            throw Self.mapLoadError(error)
         }
     }
 
