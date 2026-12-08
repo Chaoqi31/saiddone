@@ -198,7 +198,7 @@ private struct EnginesStep: View {
                             Button(tr("Retry with hf-mirror")) {
                                 settings.prefs.downloadMirror = true
                                 for model in failedModels {
-                                    root.library.download(model, mirror: true)
+                                    root.library.download(model, mirror: true, proxy: settings.prefs.proxy)
                                 }
                             }
                             .buttonStyle(.borderedProminent)
@@ -208,6 +208,7 @@ private struct EnginesStep: View {
                 }
             }
             .formStyle(.grouped)
+            .onAppear { root.library.refresh() }
         }
     }
 }

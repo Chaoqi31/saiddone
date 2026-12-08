@@ -71,12 +71,30 @@ final class AppRoot: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
-    /// A recording in progress is dropped rather than left muting the Mac's output, and debounced saves flush cleanly.
+    /// A recording in progress is dropped rather than left muting the Mac's output, debounced saves flush cleanly,
+    /// and active local engine workers (such as Qwen3-ASR) get a bounded chance to exit before termination.
     func applicationWillTerminate(_ notification: Notification) {
         dictation.cancel()
         hotkeys.stop()
         settings.flush()
         vault.flush()
+        Self.runBoundedShutdown(timeout: .seconds(2)) { [engines] in
+            await engines.shutdown()
+        }
+    }
+
+    /// Waits synchronously up to `timeout` for async teardown off the main actor, cancelling if it stalls.
+    @discardableResult
+    static func runBoundedShutdown(timeout: DispatchTimeInterval = .seconds(2),
+                                   _ operation: @escaping @Sendable () async -> Void) -> Bool {
+        let done = DispatchSemaphore(value: 0)
+        let task = Task.detached(priority: .userInitiated) {
+            await operation()
+            done.signal()
+        }
+        let finished = done.wait(timeout: .now() + timeout) == .success
+        if !finished { task.cancel() }
+        return finished
     }
 
     /// What the user does about an issue, wherever it is shown.
@@ -89,7 +107,7 @@ final class AppRoot: NSObject, NSApplicationDelegate {
         case .globeKeyAssigned:
             permissions.openKeyboardSettings()
         case let .modelNotInstalled(model):
-            library.download(model, mirror: settings.prefs.downloadMirror)
+            library.download(model, mirror: settings.prefs.downloadMirror, proxy: settings.prefs.proxy)
             if settings.prefs.onboardingCompleted { windows.showMain(.engines) }
         case .credentialMissing, .speechModelNotChosen, .aiModelNotChosen, .onDeviceAIUnavailable:
             if settings.prefs.onboardingCompleted { windows.showMain(.engines) } else { windows.showOnboarding() }

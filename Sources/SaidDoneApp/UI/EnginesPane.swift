@@ -24,6 +24,7 @@ struct EnginesPane: View {
             NetworkSection(settings: settings)
         }
         .formStyle(.grouped)
+        .onAppear { root.library.refresh() }
     }
 }
 
@@ -306,12 +307,12 @@ private struct ModelRow: View {
             if library.failures[model] != nil, !root.settings.prefs.downloadMirror {
                 Button(tr("Retry with hf-mirror")) {
                     root.settings.prefs.downloadMirror = true
-                    library.download(model, mirror: true)
+                    library.download(model, mirror: true, proxy: root.settings.prefs.proxy)
                     select()
                 }
             }
             Button(tr("Download")) {
-                library.download(model, mirror: root.settings.prefs.downloadMirror)
+                library.download(model, mirror: root.settings.prefs.downloadMirror, proxy: root.settings.prefs.proxy)
                 select()
             }
         }

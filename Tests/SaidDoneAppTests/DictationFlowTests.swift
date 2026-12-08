@@ -141,6 +141,39 @@ struct DictationFlowTests {
         #expect(harness.dictation.notice == nil)
     }
 
+    @Test func aiBudgetPassesRequestThroughForAskAndDictationModes() {
+        let cloudSetup = EngineSetup(
+            speech: SpeechSetup(.whisper(.largeV3Turbo), key: "", proxy: nil),
+            ai: AISetup(.cloud(CloudPreset.deepseek.defaultEndpoint), key: "sk-test", proxy: nil)
+        )
+        let localSetup = EngineSetup(
+            speech: SpeechSetup(.whisper(.largeV3Turbo), key: "", proxy: nil),
+            ai: AISetup(.qwen(.qwen3_4B), key: "", proxy: nil)
+        )
+
+        #expect(Dictation.aiBudget(for: cloudSetup, audio: .seconds(2), request: .ask(selection: "")) == .seconds(30))
+        #expect(Dictation.aiBudget(for: localSetup, audio: .seconds(2), request: .ask(selection: "hi")) == .seconds(60))
+        #expect(Dictation.aiBudget(for: cloudSetup, audio: .seconds(2), request: .dictate) == .seconds(8))
+        #expect(Dictation.aiBudget(for: localSetup, audio: .seconds(2), request: .dictate) == .seconds(30))
+        #expect(Dictation.aiBudget(for: cloudSetup, audio: .seconds(60), request: .translate(to: .english)) == .seconds(24))
+    }
+
+    @Test func boundedShutdownCompletesWithoutDeadlockingMainActorAndEnforcesTimeout() {
+        let completed = AppRoot.runBoundedShutdown(timeout: .milliseconds(500)) {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(completed)
+
+        let clock = ContinuousClock()
+        let start = clock.now
+        let timedOut = AppRoot.runBoundedShutdown(timeout: .milliseconds(60)) {
+            try? await Task.sleep(for: .seconds(5))
+        }
+        let elapsed = start.duration(to: clock.now)
+        #expect(!timedOut)
+        #expect(elapsed < .seconds(1))
+    }
+
     /// Effects run inside `raise`, and jobs hop actors; give the main actor a moment to drain both.
     private func settled() async {
         for _ in 0..<20 {

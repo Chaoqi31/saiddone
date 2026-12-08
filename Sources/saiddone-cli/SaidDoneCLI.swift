@@ -41,6 +41,7 @@ struct Run: AsyncParsableCommand {
     func run() async throws {
         // Arguments are parsed before the audio is read, so a bad spec fails with its own message.
         let proxy = try proxy.map(parseProxy)
+        let request = try parseRequest()
         let speechEngine = try parseSpeech(speech)
         let aiEngine = try parseAI(ai)
         let searchSetup = try search.flatMap(parseSearch)
@@ -57,20 +58,27 @@ struct Run: AsyncParsableCommand {
         let context = JobContext(language: language == "auto" ? nil : Language(rawValue: language), lexicon: lexicon)
 
         let engines = Engines()
-        let clock = ContinuousClock()
-        let loadStart = clock.now
-        try await engines.prepare(setup)
-        print("loaded in \(loadStart.duration(to: clock.now))")
-        let pipeline = await engines.pipeline(for: setup)
-        let runStart = clock.now
-        let result = try await pipeline.run(samples, try parseRequest(), context,
-                                            budget: Budget.ai(local: aiEngine.isLocal, audio: samples.length)) {
-            print("stage: \($0.rawValue) at \(runStart.duration(to: clock.now))")
+        do {
+            let clock = ContinuousClock()
+            let loadStart = clock.now
+            try await engines.prepare(setup)
+            print("loaded in \(loadStart.duration(to: clock.now))")
+            let pipeline = await engines.pipeline(for: setup)
+            let runStart = clock.now
+            let result = try await pipeline.run(samples, request, context,
+                                                budget: Budget.ai(local: aiEngine.isLocal, audio: samples.length,
+                                                                  request: request)) {
+                print("stage: \($0.rawValue) at \(runStart.duration(to: clock.now))")
+            }
+            print("audio: \(samples.length)")
+            print("transcript: \(result.transcript)")
+            print("output: \(result.output)")
+            print("elapsed: \(result.elapsed)")
+            await engines.shutdown()
+        } catch {
+            await engines.shutdown()
+            throw error
         }
-        print("audio: \(samples.length)")
-        print("transcript: \(result.transcript)")
-        print("output: \(result.output)")
-        print("elapsed: \(result.elapsed)")
     }
 
     private func parseRequest() throws -> Request {
@@ -86,8 +94,10 @@ struct Download: AsyncParsableCommand {
 
     @Argument(help: "whisper[:turbo|compact|large], qwen3-asr, or qwen[:4b|1.7b|8b]") var model: String
     @Flag(help: "Download through hf-mirror.com.") var mirror = false
+    @Option(help: "host:port") var proxy: String?
 
     func run() async throws {
+        let proxy = try proxy.map(parseProxy)
         let local: LocalModel
         if model.hasPrefix("whisper"), case let .whisper(whisper) = try parseSpeech(model) {
             local = .whisper(whisper)
@@ -99,7 +109,7 @@ struct Download: AsyncParsableCommand {
             throw ValidationError("Not an on-device model: \(model)")
         }
         let shown = OSAllocatedUnfairLock(initialState: -1)
-        try await ModelFiles.standard.download(local, mirror: mirror) { fraction in
+        try await ModelFiles.standard.download(local, mirror: mirror, proxy: proxy) { fraction in
             let percent = Int(fraction * 100)
             if shown.withLock({ last in defer { last = percent }; return percent > last }) { print("\(percent)%") }
         }
@@ -116,8 +126,16 @@ struct ListModels: AsyncParsableCommand {
     func run() async throws {
         let endpoint = try parseEndpoint(self.endpoint + "#", presets: CloudPreset.chat + CloudPreset.speech,
                                          custom: .customChat)
-        for name in try await Engines().models(at: endpoint, key: key(endpoint.vendor), proxy: try proxy.map(parseProxy)) {
-            print(name)
+        let proxy = try proxy.map(parseProxy)
+        let engines = Engines()
+        do {
+            for name in try await engines.models(at: endpoint, key: key(endpoint.vendor), proxy: proxy) {
+                print(name)
+            }
+            await engines.shutdown()
+        } catch {
+            await engines.shutdown()
+            throw error
         }
     }
 }

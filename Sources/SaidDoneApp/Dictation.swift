@@ -307,7 +307,8 @@ final class Dictation {
             }
             let pipeline = await engines.pipeline(for: setup)
             let result = try await pipeline.run(job.audio, job.request, context,
-                                                budget: Budget.ai(local: setup.ai.engine.isLocal, audio: job.audio.length)) { stage in
+                                                budget: Self.aiBudget(for: setup, audio: job.audio.length,
+                                                                      request: job.request)) { stage in
                 Task { @MainActor [weak self] in self?.setStage(stage, for: id) }
             }
             transcript = result.transcript
@@ -360,6 +361,10 @@ final class Dictation {
     }
 
     // MARK: - Helpers
+
+    static func aiBudget(for setup: EngineSetup, audio: Duration, request: Request) -> Duration {
+        Budget.ai(local: setup.ai.engine.isLocal, audio: audio, request: request)
+    }
 
     private func captureSelection(for id: RecordingID) {
         selection?.task.cancel()

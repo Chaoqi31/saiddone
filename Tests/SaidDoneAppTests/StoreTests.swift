@@ -180,6 +180,54 @@ struct ModelLibraryTests {
         library.cancel(model)  // nothing running; a no-op
         library.remove(model)  // and removing again is safe
     }
+
+    @Test func downloadForwardsMirrorAndProxyToModelFiles() async throws {
+        let root = try folder()
+        let model = LocalModel.qwenASR(.qwen3_1_7B_8bit)
+        let proxy = Proxy(host: "127.0.0.1", port: 7890)
+        let captured = LockedBox<(LocalModel, Bool, Proxy?)?>(nil)
+        let library = ModelLibrary(files: ModelFiles(root: root)) { requested, mirror, forwardedProxy, progress in
+            captured.set((requested, mirror, forwardedProxy))
+            progress(0.5)
+            progress(1.0)
+        }
+
+        library.download(model, mirror: true, proxy: proxy)
+        for _ in 0..<40 where library.isDownloading(model) {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+
+        let recorded = try #require(captured.get())
+        #expect(recorded.0 == model)
+        #expect(recorded.1 == true)
+        #expect(recorded.2 == proxy)
+        #expect(library.installed.contains(model))
+        #expect(library.failures[model] == nil)
+    }
+
+    @Test func refreshDetectsExternallyInstalledModelsReadOnly() throws {
+        let root = try folder()
+        let files = ModelFiles(root: root)
+        let library = ModelLibrary(files: files)
+        #expect(library.installed.isEmpty)
+
+        let model = LocalModel.whisper(.largeV3TurboCompact)
+        let modelFolder = files.folder(model)
+        try FileManager.default.createDirectory(at: modelFolder, withIntermediateDirectories: true)
+        try Data().write(to: modelFolder.appending(path: ".saiddone-complete"))
+
+        library.refresh()
+        #expect(library.installed == [model])
+    }
+}
+
+private final class LockedBox<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: T
+
+    init(_ value: T) { self.value = value }
+    func get() -> T { lock.withLock { value } }
+    func set(_ newValue: T) { lock.withLock { value = newValue } }
 }
 
 import AppKit
