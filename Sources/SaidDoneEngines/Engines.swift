@@ -13,24 +13,12 @@ public struct SpeechSetup: Hashable, Sendable {
     public let engine: SpeechEngine
     public let key: String
     public let proxy: Proxy?
-    let runtimeProxy: Proxy?
 
     public init(_ engine: SpeechEngine, key: String, proxy: Proxy?) {
         let local = engine.localModel != nil
         self.engine = engine
         self.key = local ? "" : key
         self.proxy = local ? nil : proxy
-        self.runtimeProxy = proxy
-    }
-
-    public static func == (lhs: SpeechSetup, rhs: SpeechSetup) -> Bool {
-        lhs.engine == rhs.engine && lhs.key == rhs.key && lhs.proxy == rhs.proxy
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(engine)
-        hasher.combine(key)
-        hasher.combine(proxy)
     }
 }
 
@@ -120,6 +108,7 @@ public actor Engines {
     private let makeSession: @Sendable (Proxy?) -> URLSession
     private let idleTimeout: Duration?
     private var speech: (setup: SpeechSetup, engine: any Transcriber)?
+    private var qwenRuntimeProxy: Proxy?
     private var ai: (setup: AISetup, engine: any ChatModel)?
     private var sessions: [Proxy?: URLSession] = [:]
     private var primed: [PrimeKey: ContinuousClock.Instant] = [:]
@@ -151,21 +140,27 @@ public actor Engines {
         idleEvictionTask?.cancel()
     }
 
-    public func pipeline(for setup: EngineSetup) -> Pipeline {
+    public func pipeline(for setup: EngineSetup, runtimeProxy: Proxy? = nil) -> Pipeline {
         var search: any SearchEngine = NoSearch()
         if let configured = setup.search {
             search = TavilySearch(key: configured.key, session: session(configured.proxy),
                                   endpoint: configured.endpoint ?? TavilySearch.endpoint)
         }
-        let speechEngine = transcriber(setup.speech)
+        let speechEngine = transcriber(setup.speech, runtimeProxy: runtimeProxy)
+        if let qwenASR = speechEngine as? Qwen3ASRTranscriber, qwenRuntimeProxy != runtimeProxy {
+            qwenRuntimeProxy = runtimeProxy
+            Task { await qwenASR.updateProxy(runtimeProxy) }
+        }
         let aiEngine = chatModel(setup.ai)
         scheduleIdleEvictionIfNeeded()
         return Pipeline(transcriber: speechEngine, chat: aiEngine, search: search)
     }
 
     /// Loads on-device models concurrently. Awaited before a job runs, so loading never counts against the AI budget.
-    public func prepare(_ setup: EngineSetup) async throws(EngineError) {
-        let localSpeech = transcriber(setup.speech) as? any LocalEngine
+    public func prepare(_ setup: EngineSetup, runtimeProxy: Proxy? = nil) async throws(EngineError) {
+        let speechEngine = transcriber(setup.speech, runtimeProxy: runtimeProxy)
+        await syncRuntimeProxy(runtimeProxy, on: speechEngine)
+        let localSpeech = speechEngine as? any LocalEngine
         let localAI = chatModel(setup.ai) as? any LocalEngine
         scheduleIdleEvictionIfNeeded()
         do {
@@ -187,8 +182,9 @@ public actor Engines {
 
     /// Loads on-device models and opens cloud connections concurrently, so a job that follows soon pays for neither.
     /// Called at launch and whenever a recording starts; failures surface when the job runs.
-    public func prewarm(_ setup: EngineSetup) async {
-        let speechEngine = transcriber(setup.speech)
+    public func prewarm(_ setup: EngineSetup, runtimeProxy: Proxy? = nil) async {
+        let speechEngine = transcriber(setup.speech, runtimeProxy: runtimeProxy)
+        await syncRuntimeProxy(runtimeProxy, on: speechEngine)
         let aiEngine = chatModel(setup.ai)
         scheduleIdleEvictionIfNeeded()
         async let warmSpeech: Void = {
@@ -217,6 +213,7 @@ public actor Engines {
         if let activeSpeech = speech, activeSpeech.setup.engine.localModel != nil {
             activeQwenASR = activeSpeech.engine as? Qwen3ASRTranscriber
             speech = nil
+            qwenRuntimeProxy = nil
         }
         var unloadedMLX = false
         if let activeAI = ai, activeAI.setup.engine.isLocal {
@@ -237,8 +234,9 @@ public actor Engines {
     }
 
     /// Proves the speech half works end to end: loads the model, or sends a second of silence to the service.
-    public func test(_ setup: SpeechSetup) async throws(EngineError) {
-        let engine = transcriber(setup)
+    public func test(_ setup: SpeechSetup, runtimeProxy: Proxy? = nil) async throws(EngineError) {
+        let engine = transcriber(setup, runtimeProxy: runtimeProxy)
+        await syncRuntimeProxy(runtimeProxy, on: engine)
         scheduleIdleEvictionIfNeeded()
         if let local = engine as? any LocalEngine { return try await local.load() }
         _ = try await engine.transcribe(AudioSamples(samples: [Float](repeating: 0, count: 16_000)), hints: RecognitionHints())
@@ -259,13 +257,14 @@ public actor Engines {
 
     // MARK: - Building
 
-    private func transcriber(_ setup: SpeechSetup) -> any Transcriber {
+    private func syncRuntimeProxy(_ proxy: Proxy?, on engine: any Transcriber) async {
+        guard let qwenASR = engine as? Qwen3ASRTranscriber, qwenRuntimeProxy != proxy else { return }
+        qwenRuntimeProxy = proxy
+        await qwenASR.updateProxy(proxy)
+    }
+
+    private func transcriber(_ setup: SpeechSetup, runtimeProxy: Proxy?) -> any Transcriber {
         if let speech, speech.setup == setup {
-            if let qwenASR = speech.engine as? Qwen3ASRTranscriber, speech.setup.runtimeProxy != setup.runtimeProxy {
-                let proxy = setup.runtimeProxy
-                self.speech = (setup, qwenASR)
-                Task { await qwenASR.updateProxy(proxy) }
-            }
             return speech.engine
         }
         let previousQwenASR = speech?.engine as? Qwen3ASRTranscriber
@@ -273,12 +272,13 @@ public actor Engines {
         case let .whisper(model):
             WhisperKitTranscriber(model: model, files: files)
         case let .qwenASR(model):
-            Qwen3ASRTranscriber(model: model, files: files, proxy: setup.runtimeProxy)
+            Qwen3ASRTranscriber(model: model, files: files, proxy: runtimeProxy)
         case let .cloud(endpoint):
             CloudTranscriber(transport: transport(endpoint, key: setup.key, proxy: setup.proxy), model: endpoint.model)
         case let .volcengine(appID):
             VolcengineTranscriber(appID: appID, key: setup.key, session: session(setup.proxy))
         }
+        qwenRuntimeProxy = engine is Qwen3ASRTranscriber ? runtimeProxy : nil
         speech = (setup, engine)
         if let previousQwenASR {
             Task { await previousQwenASR.shutdown() }
@@ -303,7 +303,7 @@ public actor Engines {
         return engine
     }
 
-    private var hasLocalEngine: Bool {
+    var hasLocalEngine: Bool {
         speech?.setup.engine.localModel != nil || ai?.setup.engine.isLocal == true
     }
 

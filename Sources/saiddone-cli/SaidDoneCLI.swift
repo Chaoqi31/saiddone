@@ -61,9 +61,9 @@ struct Run: AsyncParsableCommand {
         do {
             let clock = ContinuousClock()
             let loadStart = clock.now
-            try await engines.prepare(setup)
+            try await engines.prepare(setup, runtimeProxy: proxy)
             print("loaded in \(loadStart.duration(to: clock.now))")
-            let pipeline = await engines.pipeline(for: setup)
+            let pipeline = await engines.pipeline(for: setup, runtimeProxy: proxy)
             let runStart = clock.now
             let result = try await pipeline.run(samples, request, context,
                                                 budget: Budget.ai(local: aiEngine.isLocal, audio: samples.length,

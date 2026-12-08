@@ -29,8 +29,13 @@ protocol RecorderBackend: AnyObject, Sendable {
 @MainActor @Observable
 final class Recorder {
     enum State: Equatable, Sendable {
+        enum Purpose: Equatable, Sendable {
+            case recording
+            case metering
+        }
+
         case idle
-        case starting
+        case starting(Purpose)
         case recording
         case metering
     }
@@ -53,7 +58,6 @@ final class Recorder {
     @ObservationIgnored private var deviceListener: DeviceListener?
     @ObservationIgnored private var capture: Capture?
     @ObservationIgnored private var meterTask: Task<Void, Never>?
-    @ObservationIgnored private var startingForRecording = false
     @ObservationIgnored private var generation = 0
 
     convenience init() {
@@ -81,7 +85,7 @@ final class Recorder {
     }
 
     private var ownsRecording: Bool {
-        state == .recording || (state == .starting && startingForRecording)
+        state == .recording || state == .starting(.recording)
     }
 
     /// Starts recording from the chosen microphone. Returns whether the choice had to be substituted because the
@@ -91,10 +95,9 @@ final class Recorder {
     func start(_ choice: MicrophoneChoice) async throws(CaptureError) -> Bool {
         meterTask?.cancel()
         meterTask = nil
-        let targetGeneration = beginTransition(forRecording: true)
+        let targetGeneration = beginTransition(for: .recording)
         let substituted = try await listen(choice, keep: true, generation: targetGeneration)
-        guard generation == targetGeneration, state == .starting else { return substituted }
-        startingForRecording = false
+        guard generation == targetGeneration, state == .starting(.recording) else { return substituted }
         state = .recording
         return substituted
     }
@@ -115,10 +118,10 @@ final class Recorder {
 
     private func runMeter(_ choice: MicrophoneChoice) async {
         guard !Task.isCancelled, !ownsRecording else { return }
-        let targetGeneration = beginTransition(forRecording: false)
+        let targetGeneration = beginTransition(for: .metering)
         do {
             _ = try await listen(choice, keep: false, generation: targetGeneration)
-            guard !Task.isCancelled, generation == targetGeneration, state == .starting, !startingForRecording else { return }
+            guard !Task.isCancelled, generation == targetGeneration, state == .starting(.metering) else { return }
             state = .metering
         } catch {
             if generation == targetGeneration {
@@ -132,19 +135,18 @@ final class Recorder {
     func stopMeter() {
         meterTask?.cancel()
         meterTask = nil
-        guard state == .metering || (state == .starting && !startingForRecording) else { return }
+        guard state == .metering || state == .starting(.metering) else { return }
         stopEngine()
     }
 
     // MARK: - Engine
 
-    private func beginTransition(forRecording: Bool) -> Int {
+    private func beginTransition(for purpose: State.Purpose) -> Int {
         let previous = generation
         generation &+= 1
         backend.cancelUpTo(previous)
         capture = nil
-        startingForRecording = forRecording
-        state = .starting
+        state = .starting(purpose)
         levels = Array(repeating: 0, count: levels.count)
         return generation
     }
@@ -152,7 +154,6 @@ final class Recorder {
     private func listen(_ choice: MicrophoneChoice, keep: Bool, generation targetGeneration: Int) async throws(CaptureError) -> Bool {
         guard isAuthorized() else {
             if generation == targetGeneration {
-                startingForRecording = false
                 state = .idle
             }
             throw .notAuthorized
@@ -183,13 +184,11 @@ final class Recorder {
         case .superseded:
             if generation == targetGeneration {
                 self.capture = nil
-                startingForRecording = false
                 state = .idle
             }
             return resolution.substituted
         case let .failed(error):
             self.capture = nil
-            startingForRecording = false
             state = .idle
             throw error
         }
@@ -204,7 +203,6 @@ final class Recorder {
     private func stopEngine() {
         let stopUpTo = generation
         generation &+= 1
-        startingForRecording = false
         state = .idle
         capture = nil
         levels = Array(repeating: 0, count: levels.count)

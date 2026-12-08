@@ -66,7 +66,8 @@ struct SpeechSection: View {
             }
             TestButton { () async throws(EngineError) in
                 try await root.engines.test(SpeechSetup(prefs.speech, key: prefs.speech.vendor.map(root.vault.key) ?? "",
-                                                        proxy: prefs.proxy))
+                                                        proxy: prefs.proxy),
+                                            runtimeProxy: prefs.proxy)
             }
             .id(prefs.speech)
         } header: {

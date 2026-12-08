@@ -81,6 +81,16 @@ struct EnginesTests {
         #expect(AISetup(deepseek, key: "x", proxy: proxy) != AISetup(deepseek, key: "", proxy: nil))
     }
 
+    @Test func changingRuntimeProxyKeepsQwenASRInstanceWarm() async throws {
+        let engines = Engines(files: ModelFiles(root: try temporaryDirectory()),
+                              makeSession: HTTP.session(proxy:),
+                              idleTimeout: nil)
+        let qwenSetup = setup(.qwenASR(.qwen3_1_7B_8bit), deepseek, key: "k1")
+        let first = await engines.pipeline(for: qwenSetup, runtimeProxy: nil)
+        let second = await engines.pipeline(for: qwenSetup, runtimeProxy: Proxy(host: "127.0.0.1", port: 7890))
+        #expect(ObjectIdentifier(first.transcriber as AnyObject) == ObjectIdentifier(second.transcriber as AnyObject))
+    }
+
     @Test func setupsTakeEachHalfsOwnKey() {
         var prefs = Preferences()
         prefs.speech = .volcengine(appID: "")
@@ -136,7 +146,10 @@ struct EnginesTests {
         let speechID = ObjectIdentifier(first.transcriber as AnyObject)
         let aiID = ObjectIdentifier(first.chat as AnyObject)
 
-        try await Task.sleep(for: .milliseconds(150))
+        for _ in 0..<40 where await engines.hasLocalEngine {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(await !engines.hasLocalEngine)
 
         let reloaded = await engines.pipeline(for: localOnly)
         #expect(ObjectIdentifier(reloaded.transcriber as AnyObject) != speechID)

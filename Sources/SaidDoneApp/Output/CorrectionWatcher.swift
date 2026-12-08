@@ -5,8 +5,12 @@ import SaidDoneCore
 @MainActor
 final class CorrectionWatcher {
     struct Anchor: Equatable {
-        let windowStart: Int?
-        let windowLength: Int
+        enum Window: Equatable {
+            case local(utf16Start: Int, utf16Length: Int)
+            case fullValue
+        }
+
+        let window: Window
         let prefix: String
         let suffix: String
     }
@@ -109,24 +113,26 @@ final class CorrectionWatcher {
             let length = docLength.map { max(0, min(desiredLength, $0 - start)) } ?? desiredLength
             guard length >= watch.insertedUTF16Length,
                   let slice = Inserter.string(watch.element, forRange: CFRange(location: start, length: length)),
-                  let anchor = Self.makeAnchor(window: slice, windowStart: start, inserted: watch.inserted)
+                  let anchor = Self.makeAnchor(window: slice, utf16Start: start, inserted: watch.inserted)
             else { continue }
             return anchor
         }
 
         if let docLength, docLength > Self.maxFallbackValueCharacters { return nil }
         guard let full = Inserter.string(watch.element, kAXValueAttribute as String) else { return nil }
-        return Self.makeAnchor(window: full, windowStart: nil, inserted: watch.inserted)
+        return Self.makeAnchor(window: full, utf16Start: nil, inserted: watch.inserted)
     }
 
     private func readWindow(_ element: AXUIElement, anchor: Anchor) -> String? {
-        if let start = anchor.windowStart {
+        switch anchor.window {
+        case let .local(utf16Start: start, utf16Length: desiredLength):
             let docLength = Inserter.int(element, kAXNumberOfCharactersAttribute as String)
-            let length = docLength.map { max(0, min(anchor.windowLength, $0 - start)) } ?? anchor.windowLength
+            let length = docLength.map { max(0, min(desiredLength, $0 - start)) } ?? desiredLength
             guard length > 0 else { return nil }
             return Inserter.string(element, forRange: CFRange(location: start, length: length))
+        case .fullValue:
+            return Inserter.string(element, kAXValueAttribute as String)
         }
-        return Inserter.string(element, kAXValueAttribute as String)
     }
 
     private func finish() {
@@ -136,16 +142,19 @@ final class CorrectionWatcher {
         if !corrections.isEmpty { onLearned(corrections) }
     }
 
-    nonisolated static func makeAnchor(window: String, windowStart: Int?, inserted: String) -> Anchor? {
+    nonisolated static func makeAnchor(window: String, utf16Start: Int?, inserted: String) -> Anchor? {
         guard let range = window.range(of: inserted, options: .backwards) else { return nil }
         let before = String(window[..<range.lowerBound])
         let after = String(window[range.upperBound...])
-        let prefix = windowStart == nil ? before : String(before.suffix(contextMargin))
-        let adjustedStart = windowStart.map { $0 + ((before as NSString).length - (prefix as NSString).length) }
         let suffix = String(after.prefix(contextMargin))
-        let windowLength = (prefix as NSString).length + (inserted as NSString).length
-            + (suffix as NSString).length + editGrowthMargin
-        return Anchor(windowStart: adjustedStart, windowLength: windowLength, prefix: prefix, suffix: suffix)
+        if let utf16Start {
+            let prefix = String(before.suffix(contextMargin))
+            let adjustedStart = utf16Start + ((before as NSString).length - (prefix as NSString).length)
+            let length = (prefix as NSString).length + (inserted as NSString).length
+                + (suffix as NSString).length + editGrowthMargin
+            return Anchor(window: .local(utf16Start: adjustedStart, utf16Length: length), prefix: prefix, suffix: suffix)
+        }
+        return Anchor(window: .fullValue, prefix: before, suffix: suffix)
     }
 
     nonisolated static func extractEdited(window: String, prefix: String, suffix: String) -> String? {

@@ -87,14 +87,12 @@ struct PermissionsModelTests {
 
 struct BrowserSiteTests {
     private final class MockAXNode {
-        let role: String?
         let url: Any?
         let document: Any?
         var parent: MockAXNode?
         var window: MockAXNode?
 
-        init(role: String? = nil, url: Any? = nil, document: Any? = nil, parent: MockAXNode? = nil, window: MockAXNode? = nil) {
-            self.role = role
+        init(url: Any? = nil, document: Any? = nil, parent: MockAXNode? = nil, window: MockAXNode? = nil) {
             self.url = url
             self.document = document
             self.parent = parent
@@ -114,18 +112,17 @@ struct BrowserSiteTests {
 
     @Test func findURLWalksParentsToAXWebAreaWithCFURL() {
         let cfURL = CFURLCreateWithString(kCFAllocatorDefault, "https://github.com/Chaoqi31/saiddone/pulls" as CFString, nil)!
-        let webArea = MockAXNode(role: "AXWebArea", url: cfURL)
+        let webArea = MockAXNode(url: cfURL)
         var node = webArea
         for _ in 0..<8 {
-            node = MockAXNode(role: "AXGroup", parent: node)
+            node = MockAXNode(parent: node)
         }
-        let focused = MockAXNode(role: "AXTextArea", parent: node)
+        let focused = MockAXNode(parent: node)
 
         let found = BrowserSite.findURL(
             startingAt: focused,
             urlValue: { $0.url },
             documentValue: { $0.document },
-            role: { $0.role },
             parent: { $0.parent },
             window: { $0.window }
         )
@@ -133,30 +130,28 @@ struct BrowserSiteTests {
     }
 
     @Test func findURLWalksPastBlankIframeAndFallsBackToWindowBeyondMaxDepth() {
-        let outerWeb = MockAXNode(role: "AXWebArea", url: "https://mail.google.com/mail/u/0/#inbox")
-        let innerWeb = MockAXNode(role: "AXWebArea", url: "about:blank", parent: outerWeb)
-        let editor = MockAXNode(role: "AXTextArea", parent: innerWeb)
+        let outerWeb = MockAXNode(url: "https://mail.google.com/mail/u/0/#inbox")
+        let innerWeb = MockAXNode(url: "about:blank", parent: outerWeb)
+        let editor = MockAXNode(parent: innerWeb)
         let iframeFound = BrowserSite.findURL(
             startingAt: editor,
             urlValue: { $0.url },
             documentValue: { $0.document },
-            role: { $0.role },
             parent: { $0.parent },
             window: { $0.window }
         )
         #expect(iframeFound == "https://mail.google.com/mail/u/0/#inbox")
 
-        let window = MockAXNode(role: "AXWindow", document: "https://docs.swift.org/swift-book/")
-        var deep = MockAXNode(role: "AXGroup")
+        let window = MockAXNode(document: "https://docs.swift.org/swift-book/")
+        var deep = MockAXNode()
         for _ in 0..<15 {
-            deep = MockAXNode(role: "AXGroup", parent: deep)
+            deep = MockAXNode(parent: deep)
         }
         deep.window = window
         let fallbackFound = BrowserSite.findURL(
             startingAt: deep,
             urlValue: { $0.url },
             documentValue: { $0.document },
-            role: { $0.role },
             parent: { $0.parent },
             window: { $0.window }
         )
@@ -321,11 +316,16 @@ struct CorrectionWatcherTests {
     @Test func midDocumentAnchorExtractsEditedSliceWithoutFullDocumentMatch() {
         let window = "header text before. deploy to Verso now. trailing paragraph after."
         let inserted = "deploy to Verso now."
-        let anchor = CorrectionWatcher.makeAnchor(window: window, windowStart: 100, inserted: inserted)
+        let anchor = CorrectionWatcher.makeAnchor(window: window, utf16Start: 100, inserted: inserted)
         #expect(anchor != nil)
         #expect(anchor?.prefix == "header text before. ")
         #expect(anchor?.suffix == " trailing paragraph afte")
-        #expect(anchor?.windowStart == 100)
+        if case let .local(utf16Start: start, utf16Length: length) = anchor?.window {
+            #expect(start == 100)
+            #expect(length > inserted.utf16.count)
+        } else {
+            Issue.record("expected .local anchor window, got \(String(describing: anchor?.window))")
+        }
 
         let editedWindow = "header text before. deploy to Vercel now. trailing paragraph after."
         let extracted = CorrectionWatcher.extractEdited(
@@ -335,6 +335,10 @@ struct CorrectionWatcherTests {
         )
         #expect(extracted == "deploy to Vercel now.")
         #expect(Lexicon.corrections(inserted: inserted, edited: extracted!) == [Correction(heard: "Verso", meant: "Vercel")])
+
+        let fullAnchor = CorrectionWatcher.makeAnchor(window: window, utf16Start: nil, inserted: inserted)
+        #expect(fullAnchor?.window == .fullValue)
+        #expect(fullAnchor?.prefix == "header text before. ")
     }
 }
 
@@ -397,9 +401,11 @@ struct FirstRunAndPolishTests {
         #expect(!initial.hasAudio)
 
         let samples = AudioSamples(samples: (0..<16_000).map { Float(sin(Double($0) * 0.05) * 0.4) })
-        await store.persistAudio(samples, for: job.id)
+        await store.enqueueAudio(samples, for: job.id)
+        await store.close(job.id, transcript: "hello", outcome: .delivered("Hello.", .inserted), retention: .forever)
         let updated = try #require(await store.entry(job.id))
         #expect(updated.hasAudio)
+        #expect(updated.outcome == .delivered("Hello.", .inserted))
         #expect(FileManager.default.fileExists(atPath: store.audioURL(job.id).path))
     }
 
@@ -514,7 +520,9 @@ struct RecorderStateTests {
         #expect(recorder.state == .idle)
 
         recorder.startMeter(.automatic)
-        try await Task.sleep(for: .milliseconds(30))
+        for _ in 0..<40 where recorder.state != .metering {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         #expect(recorder.state == .metering)
         #expect(recorder.isMetering)
 
@@ -530,13 +538,13 @@ struct RecorderStateTests {
         for _ in 0..<20 where backend.pendingCount == 0 {
             try await Task.sleep(for: .milliseconds(5))
         }
-        #expect(recorder.state == .starting)
+        #expect(recorder.state == .starting(.recording))
         #expect(backend.pendingCount == 1)
 
         recorder.startMeter(.automatic)
         try await Task.sleep(for: .milliseconds(25))
         #expect(backend.pendingCount == 1, "startMeter must not start a second open or cancel an in-flight recording")
-        #expect(recorder.state == .starting)
+        #expect(recorder.state == .starting(.recording))
 
         let call = backend.resolveNext(with: .started)
         _ = try await recordingTask.value
@@ -558,7 +566,7 @@ struct RecorderStateTests {
         for _ in 0..<20 where backend.pendingCount == 0 {
             try await Task.sleep(for: .milliseconds(5))
         }
-        #expect(recorder.state == .starting)
+        #expect(recorder.state == .starting(.recording))
 
         recorder.discard()
         #expect(recorder.state == .idle)

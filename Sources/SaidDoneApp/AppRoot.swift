@@ -148,7 +148,8 @@ final class AppRoot: NSObject, NSApplicationDelegate {
             return Warmup(setup: EngineSetup(self.settings.prefs, key: self.vault.key), installed: self.library.installed)
         } apply: { warmup in
             guard let warmup else { return }
-            Task { await self.engines.prewarm(warmup.setup) }
+            let runtimeProxy = self.settings.prefs.proxy
+            Task { await self.engines.prewarm(warmup.setup, runtimeProxy: runtimeProxy) }
         }
     }
 }

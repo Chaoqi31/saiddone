@@ -164,7 +164,7 @@ struct DictationFlowTests {
 
         let clock = ContinuousClock()
         let start = clock.now
-        let timedOut = AppRoot.runBoundedShutdown(timeout: .milliseconds(60)) {
+        let timedOut = AppRoot.runBoundedShutdown(timeout: .milliseconds(30)) {
             try? await Task.sleep(for: .seconds(5))
         }
         let elapsed = start.duration(to: clock.now)

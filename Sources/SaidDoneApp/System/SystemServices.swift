@@ -74,7 +74,6 @@ enum BrowserSite {
         maxDepth: Int = maxParentWalk,
         urlValue: (Node) -> Any?,
         documentValue: (Node) -> Any?,
-        role: (Node) -> String?,
         parent: (Node) -> Node?,
         window: (Node) -> Node?
     ) -> String? {
@@ -83,7 +82,6 @@ enum BrowserSite {
         while let node = current, hops <= maxDepth {
             if let url = httpURL(from: urlValue(node)) { return url }
             if let doc = httpURL(from: documentValue(node)) { return doc }
-            _ = role(node)
             hops += 1
             current = parent(node)
         }
@@ -103,7 +101,6 @@ enum BrowserSite {
             maxDepth: maxParentWalk,
             urlValue: { Inserter.rawAttribute($0, kAXURLAttribute as String) },
             documentValue: { Inserter.rawAttribute($0, "AXDocument") },
-            role: { Inserter.string($0, kAXRoleAttribute as String) },
             parent: { Inserter.elementAttribute($0, kAXParentAttribute as String) },
             window: { Inserter.elementAttribute($0, kAXWindowAttribute as String) }
         )

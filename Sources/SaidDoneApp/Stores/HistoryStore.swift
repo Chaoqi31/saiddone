@@ -13,6 +13,7 @@ actor HistoryStore {
     private let notify: AsyncStream<Void>.Continuation
     private let database: Database?
     private let audio: URL
+    private var pendingAudioSaves: [JobID: (token: UUID, task: Task<Void, Never>)] = [:]
 
     init(folder: URL) {
         (changes, notify) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
@@ -35,21 +36,31 @@ actor HistoryStore {
         save(entry)
     }
 
-    nonisolated func persistAudio(_ samples: AudioSamples, for id: JobID) async {
+    func enqueueAudio(_ samples: AudioSamples, for id: JobID) {
         let target = audioURL(id)
         let temp = target.deletingLastPathComponent().appending(path: "\(id.uuidString).tmp.m4a")
-        do {
-            try AudioCodec.write(samples, to: temp)
-            try? FileManager.default.removeItem(at: target)
-            try FileManager.default.moveItem(at: temp, to: target)
-            await markAudioSaved(id)
-        } catch {
-            try? FileManager.default.removeItem(at: temp)
-            log.error("history: audio encode failed: \(error.localizedDescription, privacy: .public)")
-        }
+        let token = UUID()
+        pendingAudioSaves[id]?.task.cancel()
+        pendingAudioSaves[id] = (token, Task.detached(priority: .utility) { [weak self] in
+            var saved = false
+            do {
+                try AudioCodec.write(samples, to: temp)
+                try? FileManager.default.removeItem(at: target)
+                try FileManager.default.moveItem(at: temp, to: target)
+                saved = true
+            } catch {
+                try? FileManager.default.removeItem(at: temp)
+                log.error("history: audio encode failed: \(error.localizedDescription, privacy: .public)")
+            }
+            await self?.finishAudioSave(id, token: token, saved: saved)
+        })
     }
 
-    private func markAudioSaved(_ id: JobID) {
+    private func finishAudioSave(_ id: JobID, token: UUID, saved: Bool) {
+        if pendingAudioSaves[id]?.token == token {
+            pendingAudioSaves[id] = nil
+        }
+        guard saved else { return }
         guard var current = entry(id) else {
             try? FileManager.default.removeItem(at: audioURL(id))
             return
@@ -59,7 +70,10 @@ actor HistoryStore {
     }
 
     /// Records how a job ended. A missing row (History was cleared mid-job) stays missing.
-    func close(_ id: JobID, transcript: String?, outcome: Outcome, retention: Retention, now: Date = .now) {
+    func close(_ id: JobID, transcript: String?, outcome: Outcome, retention: Retention, now: Date = .now) async {
+        if let pending = pendingAudioSaves.removeValue(forKey: id) {
+            await pending.task.value
+        }
         guard var entry = entry(id) else { return }
         if let transcript { entry.transcript = transcript }
         entry.outcome = outcome
@@ -73,7 +87,10 @@ actor HistoryStore {
     func discard(_ id: JobID) { delete([id]) }
 
     /// Retry: marks the entry pending again and returns it with its audio, or nil when the audio is gone.
-    func reopen(_ id: JobID) -> (entry: HistoryEntry, audio: AudioSamples)? {
+    func reopen(_ id: JobID) async -> (entry: HistoryEntry, audio: AudioSamples)? {
+        if let pending = pendingAudioSaves.removeValue(forKey: id) {
+            await pending.task.value
+        }
         guard var entry = entry(id), entry.hasAudio, let samples = try? AudioCodec.read(audioURL(id)) else { return nil }
         entry.outcome = .pending
         save(entry)
@@ -126,6 +143,7 @@ actor HistoryStore {
 
     func delete(_ ids: [JobID]) {
         guard !ids.isEmpty else { return }
+        for id in ids { pendingAudioSaves.removeValue(forKey: id)?.task.cancel() }
         do {
             try database?.transaction {
                 for id in ids {
@@ -141,6 +159,8 @@ actor HistoryStore {
 
     /// Deletes every entry and recording. Lifetime usage stays.
     func deleteAll() {
+        for pending in pendingAudioSaves.values { pending.task.cancel() }
+        pendingAudioSaves.removeAll()
         run("DELETE FROM entry")
         for file in audioFiles() { try? FileManager.default.removeItem(at: file) }
         notify.yield()

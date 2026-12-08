@@ -46,7 +46,6 @@ final class Dictation {
 
     private var machine = SessionMachine(makeJobID: UUID.init)
     private var stage: Stage?
-    @ObservationIgnored private var recordingStarted = Date.now
     @ObservationIgnored private var jobs: [JobID: Job] = [:]
     @ObservationIgnored private var cancelled: Set<JobID> = []
     @ObservationIgnored private var running: (id: JobID, task: Task<Void, Never>)?
@@ -72,7 +71,6 @@ final class Dictation {
         let app: String?
         /// The browser tab's address when the recording was made in one, for site tone rules.
         let site: String?
-        let audioSave: Task<Void, Never>?
     }
 
     private let settings: SettingsStore
@@ -137,8 +135,7 @@ final class Dictation {
             guard let (entry, audio) = await history.reopen(id) else { return show(.retryUnavailable) }
             let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
             jobs[id] = Job(audio: audio, request: entry.request, app: entry.app,
-                           site: entry.app == app ? BrowserSite.url(frontmost: app) : nil,
-                           audioSave: nil)
+                           site: entry.app == app ? BrowserSite.url(frontmost: app) : nil)
             raise(.retry(id))
         }
     }
@@ -189,7 +186,6 @@ final class Dictation {
         notice = nil
         answers.close()
         corrections?.stop()
-        recordingStarted = .now
         // A microphone that vanishes mid-recording (AirPods in the case, a USB interface unplugged) ends the
         // recording with the speech already captured.
         recorder.onCaptureLost = { [weak self] in self?.raise(.finish) }
@@ -202,7 +198,8 @@ final class Dictation {
             if self.machine.recording?.id == id { self.raise(.finish) }
         }
         let setup = EngineSetup(settings.prefs, key: vault.key)
-        Task { await engines.prewarm(setup) }
+        let runtimeProxy = settings.prefs.proxy
+        Task { await engines.prewarm(setup, runtimeProxy: runtimeProxy) }
         let choice = settings.prefs.microphone
         // The microphone opens off the main actor. Waiting here used to freeze launch: AirPods make
         // AVAudioEngine.inputNode block until the main run loop answers, and this call was that run loop.
@@ -222,8 +219,6 @@ final class Dictation {
                 raise(.captureFailed(id))
                 return show(.microphoneFailed(.engineFailed))
             }
-            recordingStarted = .now
-            updatePhase()
             let playSounds = settings.prefs.sounds
             if playSounds { Sounds.start.play() }
             if settings.prefs.muteWhileRecording {
@@ -269,11 +264,8 @@ final class Dictation {
                                     retention: settings.prefs.historyRetention)
                 return raise(.jobDropped(job))
             }
-            let historyStore = self.history
-            let audioSave = Task.detached(priority: .utility) {
-                await historyStore.persistAudio(audio, for: job)
-            }
-            jobs[job] = Job(audio: audio, request: request, app: app, site: site, audioSave: audioSave)
+            await history.enqueueAudio(audio, for: job)
+            jobs[job] = Job(audio: audio, request: request, app: app, site: site)
             raise(.jobReady(job))
         }
     }
@@ -296,11 +288,11 @@ final class Dictation {
         let outcome: Outcome
         do throws(PipelineFailure) {
             do {
-                try await engines.prepare(setup)
+                try await engines.prepare(setup, runtimeProxy: prefs.proxy)
             } catch {
                 throw PipelineFailure(reason: Failure(error), stage: .preparing, transcript: nil)
             }
-            let pipeline = await engines.pipeline(for: setup)
+            let pipeline = await engines.pipeline(for: setup, runtimeProxy: prefs.proxy)
             let result = try await pipeline.run(job.audio, job.request, context,
                                                 budget: Self.aiBudget(for: setup, audio: job.audio.length,
                                                                       request: job.request)) { stage in
@@ -319,7 +311,6 @@ final class Dictation {
                 show(.failed(error.reason, entry: id, transcript: error.transcript))
             }
         }
-        await job.audioSave?.value
         await history.close(id, transcript: transcript, outcome: outcome, retention: prefs.historyRetention)
     }
 
@@ -390,7 +381,8 @@ final class Dictation {
     /// doesn't blink out between the two.
     private func updatePhase() {
         if let recording = machine.recording {
-            phase = .recording(recording.mode, recording.style, since: recordingStarted)
+            let since = if case let .recording(_, _, existing) = phase { existing } else { Date.now }
+            phase = .recording(recording.mode, recording.style, since: since)
         } else if !machine.jobs.isEmpty {
             phase = .processing(stage ?? .preparing)
         } else {
