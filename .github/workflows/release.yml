@@ -12,7 +12,20 @@ jobs:
   release:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+
+      - name: Cache Swift packages and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build
+            ~/Library/Caches/org.swift.swiftpm
+            /tmp/dd-saiddone/SourcePackages
+          key: ${{ runner.os }}-release-spm-${{ hashFiles('Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-release-spm-
+            ${{ runner.os }}-spm-${{ hashFiles('Package.resolved') }}
+            ${{ runner.os }}-spm-
 
       - name: Prepare Xcode
         run: |
@@ -29,20 +42,33 @@ jobs:
         id: version
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
+          PRERELEASE="false"
+          if [[ "$VERSION" == *-* ]]; then
+            PRERELEASE="true"
+          fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "Building SaidDone v$VERSION"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "Building SaidDone v$VERSION (prerelease=$PRERELEASE)"
 
       - name: Build DMG
         env:
           SAIDDONE_VERSION: ${{ steps.version.outputs.version }}
+          SAIDDONE_REQUIRE_METAL: "1"
+          SAIDDONE_DERIVED_DATA: /tmp/dd-saiddone
+          SAIDDONE_SOURCE_PACKAGES: /tmp/dd-saiddone/SourcePackages
         run: ./scripts/release.sh
 
       - name: Extract release notes
         run: |
           VERSION="${{ steps.version.outputs.version }}"
           awk -v ver="$VERSION" '
-            $0 ~ "^# SaidDone v" ver "$" { found=1 }
-            found && /^# SaidDone v/ && $0 !~ "^# SaidDone v" ver "$" { exit }
+            BEGIN {
+              esc = ver
+              gsub(/[.[\\^$*+?(){}|]/, "\\\\&", esc)
+              re = "^# SaidDone v" esc "([[:space:]]|$)"
+            }
+            $0 ~ re { found=1; print; next }
+            found && /^# SaidDone v/ { exit }
             found { print }
           ' RELEASE_NOTES.md > release-body.md
           if [ ! -s release-body.md ]; then
@@ -56,4 +82,4 @@ jobs:
           body_path: release-body.md
           files: dist/SaidDone.dmg
           draft: false
-          prerelease: false
+          prerelease: ${{ steps.version.outputs.prerelease }}

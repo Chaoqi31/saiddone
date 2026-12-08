@@ -31,4 +31,8 @@ if [[ "$(xcode-select -p)" == *CommandLineTools* ]]; then
   )
 fi
 
-swift test "${FLAGS[@]}" "$@"
+if (( ${#FLAGS[@]} )); then
+  swift test "${FLAGS[@]}" "$@"
+else
+  swift test "$@"
+fi

@@ -14,7 +14,18 @@ jobs:
   test:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+
+      - name: Cache Swift packages and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build
+            ~/Library/Caches/org.swift.swiftpm
+            /tmp/dd-saiddone/SourcePackages
+          key: ${{ runner.os }}-spm-${{ hashFiles('Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-
 
       - name: Prepare Xcode
         run: |
@@ -23,3 +34,19 @@ jobs:
 
       - name: Run tests
         run: scripts/test.sh
+
+      - name: Run UI and render tests
+        env:
+          SAIDDONE_UI: "1"
+        run: scripts/test.sh --filter "PanelTests|RenderTests"
+
+      - name: Upload rendered UI snapshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-renders
+          path: /tmp/saiddone-render/*.png
+          if-no-files-found: ignore
+
+      - name: Run zero-model E2E smoke
+        run: scripts/e2e.sh --ci
