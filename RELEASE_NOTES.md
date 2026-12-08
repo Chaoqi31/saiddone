@@ -1,19 +1,32 @@
-# SaidDone v2.1.0 (unreleased)
+# SaidDone v2.1.0
 
 ## New
 
 - **Ask Anything searches the web.** With a free [Tavily](https://app.tavily.com) key (Settings → Speech & AI), questions that need today's information are answered from real pages, with sources. "搜一下 X" without a named site is answered inline too; naming a site ("在B站搜索…") still opens it. Without a key everything works exactly as before.
 - **A tone per website.** Personalization can set a tone for a site (technical on `github.com`, casual elsewhere) in Safari and Chrome-family browsers. A rule covers its subdomains and beats the app's own tone.
-- **Answers structure themselves.** Ask replies past three paragraphs use numbered points and short headings.
+- **Answers structure themselves.** Ask replies past three paragraphs use numbered points and short headings, and the floating answer panel renders Markdown headings, lists, and code cleanly.
+- **Experimental on-device Qwen3-ASR (1.7B 8-bit).** Available under **Settings → Speech & AI** for Chinese and mixed Chinese-English dictation; requires [uv](https://docs.astral.sh/uv/) to provision its `mlx-audio` worker.
 - **Update notices.** SaidDone tells you when GitHub has a newer release, and the daily version check can be turned off (General), leaving a fully local install reaching no one.
+
+## Improved
+
+- **Bluetooth headsets work with Automatic microphone.** **Automatic** now follows the Mac's current system input (including AirPods and Bluetooth headsets), and audio engine setup runs off the main thread so Bluetooth handoffs don't freeze the UI.
+- **Lower memory footprint and faster prompt caching.** On-device models cap GPU cache, unload automatically when idle or under macOS memory pressure, and load speech and AI engines concurrently. Static prompt rules now precede dynamic per-app context for better prompt cache hit rates.
+- **Smaller Release binary.** Release builds strip local symbols before signing (~45% smaller app binary) and enforce that MLX's Metal shaders are bundled.
+- **Smarter speech cleanup and Ask budgeting.** Real short replies ("好", "谢谢", "thanks") are no longer discarded as filler or subtitle hallucinations; Ask mode gets a longer timeout budget, skips web search on drafting prompts, and no longer flashes a searching state without a search key.
+- **Safer pasting and correction learning.** SaidDone verifies the focused target is editable before pasting, skips sending `⌘C` in Ask mode when nothing is selected (preventing full-line copies in editors like VS Code), keeps the original clipboard intact across rapid back-to-back pastes, marks temporary clipboard writes as transient for clipboard managers, and learns CJK proper-noun corrections locally.
+- **Smarter first-run setup.** New installs initialize language, translation target, and mirror defaults from macOS locale and region, and onboarding offers an inline `hf-mirror.com` retry if a model download fails.
 
 ## Fixed
 
 - A concurrency assert in the microphone tap that could quit local 2.0.0-development builds on the first audio buffer of a recording.
 - A microphone that disappears mid-recording (AirPods into the case, a USB interface unplugged) now ends the recording with the speech already captured, instead of silently recording nothing until you stop.
 - Model downloads through hf-mirror.com that fail on missing file metadata now fall back to Hugging Face directly, so the first-run download works in mainland-China networks.
+- Per-site tone matching now reads browser tab URLs reliably across Safari and Chromium accessibility trees and accepts bare domains like `github.com`.
+- Floating voice bar and Ask answer panel center accurately on first open and follow the active screen.
+- Cloud chat endpoints fail fast on offline/DNS errors, retry only transient failures, and handle models that reject reasoning parameters without silently turning thinking back on for reasoning models.
 - `saiddone-cli` reports an unknown `--speech` or `--ai` vendor by name instead of an audio error, and a custom speech endpoint reads the right key.
-- The test suite runs on machines with only the Command Line Tools installed.
+- The test suite runs cleanly on macOS Bash 3.2 (both full Xcode and Command Line Tools), CI runs UI snapshots and zero-model end-to-end smoke checks, and `scripts/notarize.sh` stages a proper DMG with inside-out signing.
 
 # SaidDone v2.0.0
 

@@ -31,8 +31,9 @@ The Setup Assistant opens on first launch. To run it again later, open **Setting
    - Click **Allow** next to **Accessibility**. macOS opens System Settings. Turn on **SaidDone** in the list, then come back. The shortcuts and pasting both need this.
    - To use `fn` alone, click **Open Keyboard Settings** and set **Press 🌐 key to** to **Do Nothing**. Otherwise pressing `fn` also switches input sources or shows emoji.
 3. **Choose your engines.** The defaults are on-device Whisper for speech and DeepSeek for the AI.
-   - Click **Download** next to the speech model. You can continue while it downloads.
+   - Click **Download** next to the speech model. You can continue while it downloads. If a download stalls on a slow or restricted network, you can retry directly through `hf-mirror.com`.
    - Paste your DeepSeek API key, or click **Get a Key** to create one. To avoid keys entirely, set the AI engine to **On this Mac** and download Qwen3 4B.
+   - An experimental local **Qwen3-ASR 1.7B 8-bit** speech engine (aimed at Chinese and mixed speech) is also available in **Settings → Speech & AI**; it requires [uv](https://docs.astral.sh/uv/) on your Mac so SaidDone can set up its `mlx-audio` runtime.
    - Click **Test** to check an engine end to end.
 4. **Your shortcuts.** Keep the defaults, or click **Add Shortcut…** and press the keys or mouse button you want.
 5. **Try it.** Click in the text box, press `fn`, say a sentence, and press `fn` again. The text appears in the box. Then click **Done**.
@@ -66,7 +67,7 @@ If a download stalls, open **Settings → Speech & AI**, turn on **Download mode
 - **"SaidDone is damaged and can't be opened."** This is the download quarantine flag, not damage. Run `xattr -dr com.apple.quarantine /Applications/SaidDone.app` and open it again.
 - **Pressing the shortcut does nothing.** Accessibility is off. Open **System Settings → Privacy & Security → Accessibility** and turn on SaidDone. If it is already on after an update, turn it off and on again.
 - **The text was copied instead of typed.** You switched apps before it finished, or the cursor was not in a text field. Press `⌘V` to paste it. The text is also in **History**.
-- **Nothing was heard.** Open **Settings → Microphone** and watch the input level while you speak. With AirPods or another Bluetooth headset, **Automatic** records from the Mac's own microphone on purpose; pick the headset there if you want it.
+- **Nothing was heard.** Open **Settings → Microphone** and watch the input level while you speak. **Automatic** follows the Mac's current system input, including AirPods or other Bluetooth headsets; pick a specific device there if you prefer the Mac's built-in microphone.
 - **A job failed.** The voice bar shows why, with **Retry**. Every failed recording stays in **History** for at least a day, where **Run Again** processes it with your current engines.
 
 ## Upgrade from SaidDone 1.x

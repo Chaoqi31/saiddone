@@ -55,7 +55,7 @@ Pick an engine for each half in **Settings → Speech & AI**. What you pick is w
 
 | | On your Mac | Cloud, with your key |
 |---|---|---|
-| **Speech recognition** | Whisper large-v3 turbo (1.64 GB, recommended), turbo compact (646 MB), large-v3 (3.09 GB) | OpenAI, Groq, SiliconFlow, Volcengine (Doubao), or any OpenAI-compatible endpoint |
+| **Speech recognition** | Whisper large-v3 turbo (1.64 GB, recommended), turbo compact (646 MB), large-v3 (3.09 GB); Qwen3-ASR 1.7B 8-bit (2.3 GB, experimental — requires [uv](https://docs.astral.sh/uv/) for `mlx-audio`) | OpenAI, Groq, SiliconFlow, Volcengine (Doubao), or any OpenAI-compatible endpoint |
 | **AI** | Qwen3 4B (2.28 GB, recommended), 1.7B, 8B | DeepSeek (default), OpenAI, Zhipu GLM, Moonshot Kimi, SiliconFlow, OpenRouter, Groq, Ollama, LM Studio, or any OpenAI-compatible endpoint |
 
 The default setup is on-device Whisper for speech and DeepSeek for the AI, which needs a DeepSeek API key. For a setup with no key at all, choose **On this Mac** for both halves.
@@ -92,7 +92,7 @@ You need a Swift 6 toolchain: Xcode, or only the Command Line Tools. On-device A
 xcodebuild -downloadComponent MetalToolchain
 ```
 
-A build made with only the Command Line Tools runs everything except on-device AI, and says so in the app.
+A build made with only the Command Line Tools runs everything except on-device AI, and says so in the app. Set `SAIDDONE_REQUIRE_METAL=1` when running `scripts/bundle.sh` or `scripts/release.sh` to fail the build instead of shipping without Metal shaders.
 
 ## How it works
 
@@ -122,12 +122,12 @@ SAIDDONE_KEY_DEEPSEEK=sk-... swift run saiddone-cli run memo.m4a --terms "Vercel
 | Command | What it does |
 |---|---|
 | `scripts/test.sh` | Runs the Swift Testing suite, including with only the Command Line Tools. |
-| `SAIDDONE_UI=1 scripts/test.sh --filter RenderTests` | Draws every screen in English and Chinese to `/tmp/saiddone-render`. |
-| `scripts/e2e.sh` | Speaks four sample sentences with macOS voices and runs every request mode through the real engines. `--stub` needs no cloud key. |
-| `scripts/bundle.sh [debug]` | Builds `dist/SaidDone.app`. |
+| `SAIDDONE_UI=1 scripts/test.sh --filter "PanelTests|RenderTests"` | Verifies floating panel sizing and draws every screen in English and Chinese to `/tmp/saiddone-render`. |
+| `scripts/e2e.sh` | Runs every request mode through `saiddone-cli`. `--stub` uses local Whisper with stub AI/search (no cloud key); `--ci` runs a zero-model synthetic-audio smoke check with stub speech, AI, and search. |
+| `scripts/bundle.sh [debug]` | Builds `dist/SaidDone.app` (strips local symbols in Release; set `SAIDDONE_REQUIRE_METAL=1` to enforce MLX Metal shaders). |
 | `scripts/release.sh` | Builds `dist/SaidDone.dmg`, ad-hoc signed. |
 | `scripts/notarize.sh` | Builds a notarized DMG with a Developer ID. |
 
-To release, push a version tag, such as `git tag v2.0.0 && git push origin v2.0.0`. GitHub Actions builds the DMG and attaches it to the release.
+To release, push a version tag, such as `git tag v2.1.0 && git push origin v2.1.0`. GitHub Actions builds the DMG and attaches it to the release.
 
 Issues and pull requests are welcome.
