@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SaidDoneCore
 
@@ -6,7 +7,7 @@ import SaidDoneCore
 public struct ModelFiles: Sendable {
     /// Hugging Face snapshot layout: `<root>/models/<repo id>/…`.
     public let root: URL
-    /// Link a Qwen3-ASR snapshot that is already in another local Hugging Face cache, instead of downloading it again.
+    /// Reuse a Qwen3-ASR snapshot that is already in another local Hugging Face cache, instead of downloading it again.
     let adoptsExternalModels: Bool
     let externalASR: QwenASRLocator
 
@@ -27,27 +28,42 @@ public struct ModelFiles: Sendable {
     /// Every large-v3 variant uses this tokenizer.
     static let whisperTokenizer = "openai/whisper-large-v3"
 
+    /// Pure read-only install check: never creates directories or symlinks on disk.
     public func isInstalled(_ model: LocalModel) -> Bool {
         if case let .qwenASR(asr) = model {
-            // A symlink into an already-downloaded snapshot has no marker: writing one would touch that cache.
-            _ = linkExternal(asr)
-            let folder = folder(model)
-            return FileManager.default.fileExists(atPath: marker(model).path)
-                || (Self.isSymlink(folder) && Self.hasWeights(folder))
+            return qwenASRDirectory(asr) != nil
         }
         return FileManager.default.fileExists(atPath: marker(model).path)
     }
 
-    /// The directory mlx-audio should load, once `isInstalled` is true.
+    /// The directory mlx-audio should load, resolved read-only without mutating the filesystem.
     func qwenASRDirectory(_ model: QwenASRModel) -> URL? {
-        guard isInstalled(.qwenASR(model)) else { return nil }
-        return folder(.qwenASR(model)).resolvingSymlinksInPath()
+        let localModel = LocalModel.qwenASR(model)
+        let folder = folder(localModel)
+        if FileManager.default.fileExists(atPath: marker(localModel).path) {
+            return folder.resolvingSymlinksInPath()
+        }
+        if Self.isSymlink(folder), Self.hasWeights(folder) {
+            return folder.resolvingSymlinksInPath()
+        }
+        if adoptsExternalModels, !isDismissed(model),
+           let snapshot = externalASR.snapshot(repoID: model.rawValue) {
+            return snapshot
+        }
+        return nil
+    }
+
+    /// Explicitly links an existing external Qwen3-ASR snapshot into SaidDone's model folder.
+    @discardableResult
+    public func adoptExternal(_ model: QwenASRModel) -> Bool {
+        clearDismissed(model)
+        return linkExternal(model)
     }
 
     public func installed() -> Set<LocalModel> { Set(LocalModel.all.filter(isInstalled)) }
 
     /// Idempotent: finished files are not downloaded again. A model counts as installed only once every file is in.
-    public func download(_ model: LocalModel, mirror: Bool,
+    public func download(_ model: LocalModel, mirror: Bool, proxy: Proxy? = nil,
                          progress: @escaping @Sendable (Double) -> Void) async throws(DownloadError) {
         if case let .qwenASR(asr) = model {
             clearDismissed(asr)
@@ -63,13 +79,19 @@ public struct ModelFiles: Sendable {
             if free < model.approximateBytes + 500_000_000 { throw DownloadError.notEnoughSpace(needed: model.approximateBytes) }
 
             let endpoint = mirror ? "https://hf-mirror.com" : "https://huggingface.co"
-            switch model {
-            case let .whisper(whisper):
-                try await WhisperKitTranscriber.download(whisper, into: self, endpoint: endpoint, progress: progress)
-            case let .qwen(qwen):
-                try await MLXChatModel.download(qwen, into: self, endpoint: endpoint, progress: progress)
-            case let .qwenASR(asr):
-                try await Qwen3ASRTranscriber.download(asr, into: self, endpoint: endpoint, progress: progress)
+            if let proxy {
+                let session = HTTP.downloadSession(proxy: proxy)
+                defer { session.finishTasksAndInvalidate() }
+                try await downloadViaSession(model, endpoint: endpoint, session: session, progress: progress)
+            } else {
+                switch model {
+                case let .whisper(whisper):
+                    try await WhisperKitTranscriber.download(whisper, into: self, endpoint: endpoint, progress: progress)
+                case let .qwen(qwen):
+                    try await MLXChatModel.download(qwen, into: self, endpoint: endpoint, progress: progress)
+                case let .qwenASR(asr):
+                    try await Qwen3ASRTranscriber.download(asr, into: self, endpoint: endpoint, progress: progress)
+                }
             }
             try Task.checkCancellation()
             try Data().write(to: marker(model))
@@ -81,9 +103,46 @@ public struct ModelFiles: Sendable {
             // start over from Hugging Face itself.
             if case let .failed(text) = failure, mirror, text.contains("metadata") {
                 try? remove(model)
-                return try await download(model, mirror: false, progress: progress)
+                return try await download(model, mirror: false, proxy: proxy, progress: progress)
             }
             throw failure
+        }
+    }
+
+    func downloadViaSession(_ model: LocalModel, endpoint: String, session: URLSession,
+                            progress: @escaping @Sendable (Double) -> Void) async throws {
+        switch model {
+        case let .whisper(whisper):
+            let repo = "argmaxinc/whisperkit-coreml"
+            let destination = root.appending(path: "models/\(repo)", directoryHint: .isDirectory)
+            let all = try await HubProxyDownloader.listFiles(repoID: repo, endpoint: endpoint, session: session)
+            var matched = HubProxyDownloader.filter(all, matching: ["*\(whisper.rawValue)/*"])
+            let topFolders = Set(matched.compactMap { $0.split(separator: "/").first.map(String.init) })
+            if topFolders.count > 1 {
+                matched = HubProxyDownloader.filter(all, matching: ["*openai*\(whisper.rawValue)/*"])
+            }
+            guard !matched.isEmpty else {
+                throw DownloadError.failed("No WhisperKit files matched \(whisper.rawValue)")
+            }
+            try await HubProxyDownloader.downloadFiles(matched, repoID: repo, endpoint: endpoint,
+                                                       into: destination, session: session) { fraction in
+                progress(fraction * 0.99)
+            }
+            try await HubProxyDownloader.downloadSnapshot(
+                repoID: Self.whisperTokenizer, endpoint: endpoint,
+                matching: ["config.json", "tokenizer.json", "tokenizer_config.json"],
+                into: root.appending(path: "models/\(Self.whisperTokenizer)", directoryHint: .isDirectory),
+                session: session, progress: { _ in })
+        case let .qwen(qwen):
+            try await HubProxyDownloader.downloadSnapshot(
+                repoID: qwen.rawValue, endpoint: endpoint,
+                matching: ["*.safetensors", "*.json", "*.jinja"],
+                into: folder(.qwen(qwen)), session: session, progress: progress)
+        case let .qwenASR(asr):
+            try await HubProxyDownloader.downloadSnapshot(
+                repoID: asr.rawValue, endpoint: endpoint,
+                matching: ["*.safetensors", "*.json", "*.txt"],
+                into: folder(.qwenASR(asr)), session: session, progress: progress)
         }
     }
 
@@ -98,7 +157,7 @@ public struct ModelFiles: Sendable {
 
     public func remove(_ model: LocalModel) throws {
         if case let .qwenASR(asr) = model {
-            // Remember the removal. Otherwise the next install check links the external snapshot straight back.
+            // Remember the removal. Otherwise the next install check resolves the external snapshot straight back.
             let dismissed = dismissedMarker(asr)
             try FileManager.default.createDirectory(at: dismissed.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data().write(to: dismissed, options: .atomic)
@@ -149,12 +208,105 @@ public struct ModelFiles: Sendable {
         }
     }
 
-    private static func hasWeights(_ folder: URL) -> Bool {
-        FileManager.default.fileExists(atPath: folder.appending(path: "model.safetensors").path)
+    static func hasWeights(_ folder: URL) -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: folder.appending(path: "config.json").path) else { return false }
+        return fm.fileExists(atPath: folder.appending(path: "model.safetensors").path)
+            || fm.fileExists(atPath: folder.appending(path: "model.safetensors.index.json").path)
     }
 
-    private static func isSymlink(_ url: URL) -> Bool {
+    static func isSymlink(_ url: URL) -> Bool {
         (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil
+    }
+}
+
+/// Minimal Hugging Face snapshot downloader over an explicit `URLSession` (used when an HTTP/HTTPS proxy is configured,
+/// since `swift-transformers` `HubApi` and `WhisperKit.download` use `URLSession.shared` / `.default`).
+enum HubProxyDownloader {
+    private struct SiblingsResponse: Decodable {
+        struct Sibling: Decodable { let rfilename: String }
+        let siblings: [Sibling]
+    }
+
+    static func downloadSnapshot(repoID: String, endpoint: String, matching globs: [String],
+                                 into destination: URL, session: URLSession,
+                                 progress: @escaping @Sendable (Double) -> Void) async throws {
+        let all = try await listFiles(repoID: repoID, endpoint: endpoint, session: session)
+        let matched = filter(all, matching: globs)
+        guard !matched.isEmpty else {
+            throw DownloadError.failed("No matching model files found in \(repoID)")
+        }
+        try await downloadFiles(matched, repoID: repoID, endpoint: endpoint,
+                                into: destination, session: session, progress: progress)
+    }
+
+    static func listFiles(repoID: String, endpoint: String, session: URLSession) async throws -> [String] {
+        let base = endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(base)/api/models/\(repoID)/revision/main") else {
+            throw DownloadError.failed("Invalid Hugging Face URL for \(repoID)")
+        }
+        var request = URLRequest(url: url)
+        applyAuth(to: &request)
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw DownloadError.failed("Invalid response listing \(repoID)")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw DownloadError.failed("HTTP \(http.statusCode) listing \(repoID)")
+        }
+        return try JSONDecoder().decode(SiblingsResponse.self, from: data).siblings.map(\.rfilename)
+    }
+
+    static func filter(_ filenames: [String], matching globs: [String]) -> [String] {
+        guard !globs.isEmpty else { return filenames }
+        return filenames.filter { name in
+            globs.contains { pattern in
+                fnmatch(pattern, name, 0) == 0
+            }
+        }
+    }
+
+    static func downloadFiles(_ filenames: [String], repoID: String, endpoint: String,
+                              into destination: URL, session: URLSession,
+                              progress: @escaping @Sendable (Double) -> Void) async throws {
+        let base = endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let fm = FileManager.default
+        try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+        let total = max(1, filenames.count)
+        for (index, relative) in filenames.enumerated() {
+            try Task.checkCancellation()
+            let target = destination.appending(path: relative)
+            try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let encoded = relative
+                .split(separator: "/", omittingEmptySubsequences: false)
+                .map { String($0).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0) }
+                .joined(separator: "/")
+            guard let url = URL(string: "\(base)/\(repoID)/resolve/main/\(encoded)") else {
+                throw DownloadError.failed("Invalid file URL for \(relative)")
+            }
+            var request = URLRequest(url: url)
+            applyAuth(to: &request)
+            let (tempURL, response) = try await session.download(for: request)
+            defer { try? fm.removeItem(at: tempURL) }
+            guard let http = response as? HTTPURLResponse else {
+                throw DownloadError.failed("Invalid response downloading \(relative)")
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                throw DownloadError.failed("HTTP \(http.statusCode) downloading \(relative)")
+            }
+            if fm.fileExists(atPath: target.path) {
+                try fm.removeItem(at: target)
+            }
+            try fm.moveItem(at: tempURL, to: target)
+            progress(Double(index + 1) / Double(total))
+        }
+    }
+
+    private static func applyAuth(to request: inout URLRequest) {
+        let env = ProcessInfo.processInfo.environment
+        if let token = env["HF_TOKEN"] ?? env["HUGGING_FACE_HUB_TOKEN"], !token.isEmpty {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
     }
 }
 
@@ -162,11 +314,27 @@ public struct ModelFiles: Sendable {
 struct QwenASRLocator: Sendable {
     var roots: [URL]
 
-    static let standard = QwenASRLocator(roots: [
-        URL.applicationSupportDirectory.appending(path: "SGLang Omni/models"),
-        FileManager.default.homeDirectoryForCurrentUser.appending(path: ".cache/huggingface/hub"),
-        URL.cachesDirectory.appending(path: "huggingface/hub"),
-    ])
+    static var standard: QwenASRLocator { standard() }
+
+    static func standard(environment: [String: String] = ProcessInfo.processInfo.environment) -> QwenASRLocator {
+        var roots: [URL] = []
+        func appendPath(_ raw: String?, suffix: String? = nil) {
+            guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return }
+            let expanded = NSString(string: raw).expandingTildeInPath
+            var url = URL(fileURLWithPath: expanded, isDirectory: true)
+            if let suffix { url = url.appending(path: suffix, directoryHint: .isDirectory) }
+            roots.append(url)
+        }
+        appendPath(environment["SAIDDONE_QWEN_ASR_CACHE_DIR"])
+        if let hfHub = environment["HF_HUB_CACHE"], !hfHub.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            appendPath(hfHub)
+        } else {
+            appendPath(environment["HF_HOME"], suffix: "hub")
+        }
+        roots.append(FileManager.default.homeDirectoryForCurrentUser.appending(path: ".cache/huggingface/hub", directoryHint: .isDirectory))
+        roots.append(URL.cachesDirectory.appending(path: "huggingface/hub", directoryHint: .isDirectory))
+        return QwenASRLocator(roots: roots)
+    }
 
     func snapshot(repoID: String) -> URL? {
         let folder = "models--" + repoID.replacingOccurrences(of: "/", with: "--")
@@ -183,7 +351,9 @@ struct QwenASRLocator: Sendable {
                 includingPropertiesForKeys: nil) {
                 ordered.append(contentsOf: found)
             }
-            for directory in ordered where FileManager.default.fileExists(atPath: directory.appending(path: "model.safetensors").path) {
+            // Also allow direct repo layout under an explicit cache override (`<root>/<org>/<model>`).
+            ordered.append(root.appending(path: repoID, directoryHint: .isDirectory))
+            for directory in ordered where ModelFiles.hasWeights(directory) {
                 return directory
             }
         }

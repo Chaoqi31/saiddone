@@ -2,6 +2,7 @@ import AVFoundation
 import Foundation
 import SaidDoneCore
 import Testing
+@preconcurrency import WhisperKit
 @testable import SaidDoneEngines
 
 private func tone(seconds: Double, rate: Double = 16_000) -> AudioSamples {
@@ -107,6 +108,111 @@ struct EnginesTests {
         #expect(await failure { try await engines.test(AISetup(.cloud(endpoint), key: "good", proxy: nil)) } == nil)
         #expect(await failure { try await engines.test(AISetup(.cloud(endpoint), key: "bad", proxy: nil)) } == .unauthorized)
     }
+
+    @Test func unloadLocalModelsReleasesLocalButKeepsCloudAndReloadsTransparently() async throws {
+        let engines = Engines(files: ModelFiles(root: try temporaryDirectory()),
+                              makeSession: HTTP.session(proxy:),
+                              idleTimeout: nil)
+        let mixed = setup(.whisper(.largeV3Turbo), deepseek, key: "k1")
+        let first = await engines.pipeline(for: mixed)
+        let firstSpeechID = ObjectIdentifier(first.transcriber as AnyObject)
+        let firstAIID = ObjectIdentifier(first.chat as AnyObject)
+
+        await engines.unloadLocalModels()
+
+        let afterUnload = await engines.pipeline(for: mixed)
+        #expect(ObjectIdentifier(afterUnload.transcriber as AnyObject) != firstSpeechID,
+                "local speech model should be evicted and recreated transparently")
+        #expect(ObjectIdentifier(afterUnload.chat as AnyObject) == firstAIID,
+                "cloud AI client should remain intact across local model eviction")
+    }
+
+    @Test func idleEvictionUnloadsLocalModelsAfterInactivity() async throws {
+        let engines = Engines(files: ModelFiles(root: try temporaryDirectory()),
+                              makeSession: HTTP.session(proxy:),
+                              idleTimeout: .milliseconds(60))
+        let localOnly = setup(.whisper(.largeV3Turbo), .qwen(.qwen3_4B))
+        let first = await engines.pipeline(for: localOnly)
+        let speechID = ObjectIdentifier(first.transcriber as AnyObject)
+        let aiID = ObjectIdentifier(first.chat as AnyObject)
+
+        try await Task.sleep(for: .milliseconds(150))
+
+        let reloaded = await engines.pipeline(for: localOnly)
+        #expect(ObjectIdentifier(reloaded.transcriber as AnyObject) != speechID)
+        #expect(ObjectIdentifier(reloaded.chat as AnyObject) != aiID)
+    }
+
+    @Test func primeCachesOnlyOn2xxAndKeysByCredentialFingerprint() async throws {
+        let server = StubServer { received in
+            switch received.request.value(forHTTPHeaderField: "Authorization") {
+            case "Bearer good-1", "Bearer good-2":
+                return .json(["data": [["id": "m1"]]])
+            default:
+                return .http(401)
+            }
+        }
+        let engines = Engines(files: ModelFiles(root: try temporaryDirectory()),
+                              makeSession: { _ in server.session },
+                              idleTimeout: nil)
+        let endpoint = CloudEndpoint(vendor: "deepseek", baseURL: server.baseURL, model: "m1")
+        let speech = SpeechSetup(.volcengine(appID: ""), key: "", proxy: nil)
+
+        // Partial/invalid key fails with 401 and must NOT poison the 60s cache.
+        await engines.prewarm(EngineSetup(speech: speech, ai: AISetup(.cloud(endpoint), key: "partial", proxy: nil)))
+        #expect(server.received.count == 1)
+
+        // Switching to a valid key immediately primes and succeeds (2xx).
+        await engines.prewarm(EngineSetup(speech: speech, ai: AISetup(.cloud(endpoint), key: "good-1", proxy: nil)))
+        #expect(server.received.count == 2)
+
+        // Same endpoint + same valid credential hits the 60s prime cache.
+        await engines.prewarm(EngineSetup(speech: speech, ai: AISetup(.cloud(endpoint), key: "good-1", proxy: nil)))
+        #expect(server.received.count == 2)
+
+        // Different credential on the same endpoint primes again rather than reusing the old key's entry.
+        await engines.prewarm(EngineSetup(speech: speech, ai: AISetup(.cloud(endpoint), key: "good-2", proxy: nil)))
+        #expect(server.received.count == 3)
+    }
+}
+
+struct WhisperKitOptionsTests {
+    @Test func decodingOptionsAdaptToAudioDuration() {
+        let shortAudio = AudioSamples(samples: [Float](repeating: 0, count: Int(10 * 16_000)))
+        let shortOpts = WhisperKitTranscriber.decodingOptions(for: shortAudio, hints: RecognitionHints(language: .chinese))
+        #expect(shortOpts.withoutTimestamps == true)
+        #expect(shortOpts.temperatureFallbackCount == 2)
+        #expect(shortOpts.chunkingStrategy == nil)
+        #expect(shortOpts.language == "zh")
+        #expect(shortOpts.detectLanguage == false)
+
+        let midAudio = AudioSamples(samples: [Float](repeating: 0, count: Int(29 * 16_000)))
+        let midOpts = WhisperKitTranscriber.decodingOptions(for: midAudio, hints: RecognitionHints())
+        #expect(midOpts.withoutTimestamps == false)
+        #expect(midOpts.temperatureFallbackCount == 2)
+        #expect(midOpts.chunkingStrategy == nil)
+        #expect(midOpts.detectLanguage == true)
+
+        let longAudio = AudioSamples(samples: [Float](repeating: 0, count: Int(45 * 16_000)))
+        let longOpts = WhisperKitTranscriber.decodingOptions(for: longAudio, hints: RecognitionHints())
+        #expect(longOpts.withoutTimestamps == false)
+        #expect(longOpts.temperatureFallbackCount == 2)
+        #expect(longOpts.chunkingStrategy == .vad)
+    }
+
+    @Test func loadErrorsDistinguishMissingModelsFromInitFailures() {
+        #expect(WhisperKitTranscriber.mapLoadError(WhisperError.modelsUnavailable("missing")) == .modelMissing)
+        #expect(WhisperKitTranscriber.mapLoadError(WhisperError.tokenizerUnavailable("missing")) == .modelMissing)
+        #expect(WhisperKitTranscriber.mapLoadError(CocoaError(.fileReadNoSuchFile)) == .modelMissing)
+        #expect(WhisperKitTranscriber.mapLoadError(CancellationError()) == .cancelled)
+
+        let initError = WhisperKitTranscriber.mapLoadError(WhisperError.initializationError("CoreML compile failed"))
+        if case let .rejected(reason) = initError {
+            #expect(reason.contains("CoreML compile failed"))
+        } else {
+            Issue.record("expected .rejected for non-missing init error, got \(initError)")
+        }
+    }
 }
 
 struct ModelFilesTests {
@@ -130,17 +236,96 @@ struct ModelFilesTests {
         #expect(files.folder(.qwenASR(.qwen3_1_7B_8bit)).path == "/m/models/mlx-community/Qwen3-ASR-1.7B-8bit")
     }
 
-    @Test func anExistingHubSnapshotIsLinkedInsteadOfDownloaded() throws {
+    @Test func externalHubSnapshotResolvesReadOnlyAndAdoptsExplicitly() throws {
         let root = try temporaryDirectory()
         let snapshot = root.appending(path: "hub/models--mlx-community--Qwen3-ASR-1.7B-8bit/snapshots/abc")
         try FileManager.default.createDirectory(at: snapshot, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: snapshot.appending(path: "config.json"))
         try Data("weights".utf8).write(to: snapshot.appending(path: "model.safetensors"))
-        let files = ModelFiles(root: root.appending(path: "Models"), adoptsExternalModels: true,
+        let modelsRoot = root.appending(path: "Models")
+        let files = ModelFiles(root: modelsRoot, adoptsExternalModels: true,
                                externalASR: QwenASRLocator(roots: [root.appending(path: "hub")]))
         let model = LocalModel.qwenASR(.qwen3_1_7B_8bit)
+
+        // Read-only install check must NOT create directories or symlinks on disk.
         #expect(files.isInstalled(model))
+        #expect(!FileManager.default.fileExists(atPath: modelsRoot.path))
+        #expect(!ModelFiles.isSymlink(files.folder(model)))
+        #expect(files.qwenASRDirectory(.qwen3_1_7B_8bit)?.standardizedFileURL.path == snapshot.standardizedFileURL.path)
+
+        // Explicit adoption creates the symlink cleanly.
+        #expect(files.adoptExternal(.qwen3_1_7B_8bit))
+        #expect(ModelFiles.isSymlink(files.folder(model)))
         #expect(files.folder(model).resolvingSymlinksInPath().standardizedFileURL.path == snapshot.standardizedFileURL.path)
+
         try files.remove(model)
         #expect(!files.isInstalled(model))
+    }
+
+    @Test func hasWeightsRequiresConfigAndSupportsShardedWeights() throws {
+        let root = try temporaryDirectory()
+        let single = root.appending(path: "single")
+        try FileManager.default.createDirectory(at: single, withIntermediateDirectories: true)
+        try Data("weights".utf8).write(to: single.appending(path: "model.safetensors"))
+        #expect(!ModelFiles.hasWeights(single), "missing config.json must not pass")
+        try Data("{}".utf8).write(to: single.appending(path: "config.json"))
+        #expect(ModelFiles.hasWeights(single))
+
+        let sharded = root.appending(path: "hub/models--mlx-community--Qwen3-ASR-1.7B-8bit/snapshots/sharded")
+        try FileManager.default.createDirectory(at: sharded, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: sharded.appending(path: "config.json"))
+        #expect(!ModelFiles.hasWeights(sharded), "config.json without weights must not pass")
+        try Data("{\"weight_map\":{}}".utf8).write(to: sharded.appending(path: "model.safetensors.index.json"))
+        #expect(ModelFiles.hasWeights(sharded))
+
+        let files = ModelFiles(root: root.appending(path: "Models"), adoptsExternalModels: true,
+                               externalASR: QwenASRLocator(roots: [root.appending(path: "hub")]))
+        #expect(files.isInstalled(.qwenASR(.qwen3_1_7B_8bit)))
+    }
+
+    @Test func standardLocatorHasNoHardcodedSGLangPathAndHonorsEnvOverride() throws {
+        let custom = try temporaryDirectory().appending(path: "custom-asr-cache")
+        let locator = QwenASRLocator.standard(environment: ["SAIDDONE_QWEN_ASR_CACHE_DIR": custom.path])
+        #expect(locator.roots.first?.standardizedFileURL.path == custom.standardizedFileURL.path)
+        #expect(!locator.roots.contains { $0.path.contains("SGLang Omni") })
+        #expect(locator.roots.contains { $0.path.hasSuffix("/.cache/huggingface/hub") })
+    }
+
+    @Test func proxyDownloadSessionAppliesProxyAndDownloadsMatchedFiles() async throws {
+        let proxy = Proxy(host: "127.0.0.1", port: 7890)
+        let downloadSession = HTTP.downloadSession(proxy: proxy)
+        defer { downloadSession.finishTasksAndInvalidate() }
+        let dict = try #require(downloadSession.configuration.connectionProxyDictionary)
+        #expect(dict[kCFNetworkProxiesHTTPProxy as String] as? String == "127.0.0.1")
+        #expect(dict[kCFNetworkProxiesHTTPPort as String] as? Int == 7890)
+        #expect(dict[kCFNetworkProxiesHTTPSProxy as String] as? String == "127.0.0.1")
+        #expect(dict[kCFNetworkProxiesHTTPSPort as String] as? Int == 7890)
+
+        let server = StubServer { received in
+            let path = received.request.url?.path ?? ""
+            if path.hasSuffix("/api/models/mlx-community/Qwen3-ASR-1.7B-8bit/revision/main") {
+                return .json([
+                    "siblings": [
+                        ["rfilename": "config.json"],
+                        ["rfilename": "model.safetensors"],
+                        ["rfilename": "README.md"],
+                    ],
+                ])
+            }
+            if path.hasSuffix("/resolve/main/config.json") {
+                return .http(200, body: Data("{\"ok\":true}".utf8))
+            }
+            if path.hasSuffix("/resolve/main/model.safetensors") {
+                return .http(200, body: Data("weights".utf8))
+            }
+            return .http(404)
+        }
+        let files = ModelFiles(root: try temporaryDirectory())
+        try await files.downloadViaSession(.qwenASR(.qwen3_1_7B_8bit),
+                                           endpoint: "https://\(server.host)",
+                                           session: server.session) { _ in }
+        let folder = files.folder(.qwenASR(.qwen3_1_7B_8bit))
+        #expect(ModelFiles.hasWeights(folder))
+        #expect(!FileManager.default.fileExists(atPath: folder.appending(path: "README.md").path))
     }
 }

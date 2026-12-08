@@ -1,11 +1,16 @@
 import Foundation
 import Hub
+import MLX
 import MLXLLM
 import MLXLMCommon
+import os
 import SaidDoneCore
 
 /// On-device chat via MLX. Loads once, however many callers ask at the same time.
 actor MLXChatModel: ChatModel, LocalEngine {
+    static let gpuCacheLimitBytes = 20 * 1024 * 1024
+    private static let loaded = OSAllocatedUnfairLock(initialState: false)
+
     private let model: QwenModel
     private let files: ModelFiles
     private var loading: Task<ModelContainer, any Error>?
@@ -39,17 +44,25 @@ actor MLXChatModel: ChatModel, LocalEngine {
         guard Self.canRun else { throw .unsupported }
         guard files.isInstalled(.qwen(model)) else { throw .modelMissing }
         let task = loading ?? Task { [model, files] in
-            try await LLMModelFactory.shared.loadContainer(
+            let container = try await LLMModelFactory.shared.loadContainer(
                 hub: HubApi(downloadBase: files.root, useOfflineMode: true),
                 configuration: ModelConfiguration(directory: files.folder(.qwen(model))))
+            MLX.GPU.set(cacheLimit: Self.gpuCacheLimitBytes)
+            Self.loaded.withLock { $0 = true }
+            return container
         }
         loading = task
         do {
             return try await task.value
         } catch {
             loading = nil
-            throw .modelMissing
+            throw Task.isCancelled ? .cancelled : .modelMissing
         }
+    }
+
+    static func clearCacheIfLoaded() {
+        guard Self.canRun, loaded.withLock({ $0 }) else { return }
+        MLX.GPU.clearCache()
     }
 
     /// MLX needs its compiled Metal shaders, which Xcode builds into mlx-swift_Cmlx.bundle and SwiftPM alone does
