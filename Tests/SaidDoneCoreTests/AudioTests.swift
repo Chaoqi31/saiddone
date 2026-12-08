@@ -6,7 +6,7 @@ struct AudioTests {
     @Test func wavDataHeaderAndSize() {
         let a = AudioSamples(samples: [0, 0.5, -0.5, 1, -1, 2, -2, .nan], sampleRate: 16000)
         let d = a.wavData()
-        #expect(d.count == (44 + 8 * 2))  // 44-byte header + 8 × Int16
+        #expect(d.count == (44 + 8 * 2))
         #expect((String(data: d.prefix(4), encoding: .ascii)) == "RIFF")
         #expect((String(data: d.subdata(in: 8..<12), encoding: .ascii)) == "WAVE")
         #expect((String(data: d.subdata(in: 36..<40), encoding: .ascii)) == "data")
@@ -41,21 +41,20 @@ struct AudioTests {
     }
 
     @Test func adaptiveTrimmingHandlesQuietSpeechAndExplicitOverrides() {
-        var quiet = [Float](repeating: 0.0002, count: 16_000)  // 1s quiet room noise
-        quiet += [Float](repeating: 0.008, count: 8_000)       // 0.5s soft voice (< old 0.012 cutoff)
-        quiet += [Float](repeating: 0.0002, count: 16_000)     // 1s trailing noise
+        var quiet = [Float](repeating: 0.0002, count: 16_000)
+        quiet += [Float](repeating: 0.008, count: 8_000)
+        quiet += [Float](repeating: 0.0002, count: 16_000)
         let audio = AudioSamples(samples: quiet, sampleRate: 16_000)
         let adaptive = audio.trimmedSilence()
         #expect(adaptive.duration < 1.0)
         #expect(adaptive.duration > 0.4)
-        // Explicit threshold higher than the speech leaves the buffer untouched.
         #expect(audio.trimmedSilence(threshold: 0.02).samples.count == quiet.count)
     }
 
     @Test func trimsTrailingSilenceAfterSingleShortBurst() {
-        var burst = [Float](repeating: 0, count: 16_000)   // 1s silence
-        burst += [Float](repeating: 0.3, count: 480)       // single 30ms window
-        burst += [Float](repeating: 0, count: 16_000)      // 1s silence
+        var burst = [Float](repeating: 0, count: 16_000)
+        burst += [Float](repeating: 0.3, count: 480)
+        burst += [Float](repeating: 0, count: 16_000)
         let trimmed = AudioSamples(samples: burst, sampleRate: 16_000).trimmedSilence()
         #expect(trimmed.duration < 0.5)
     }

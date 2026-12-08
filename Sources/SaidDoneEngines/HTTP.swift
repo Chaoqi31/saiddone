@@ -35,8 +35,6 @@ enum HTTP {
         return URLSession(configuration: configuration)
     }
 
-    /// Returns the body of a 2xx response. Retries transient transport drops (`timedOut`, `networkConnectionLost`),
-    /// 408, 429 and 5xx twice with backoff; offline, DNS, TLS and 4xx failures fail fast without retrying.
     static func send(_ request: URLRequest, on session: URLSession) async throws(EngineError) -> (Data, HTTPURLResponse) {
         switch try await perform(request, on: session) {
         case let .success(data, response): return (data, response)
@@ -44,7 +42,6 @@ enum HTTP {
         }
     }
 
-    /// Like `send`, but surfaces non-retryable 4xx rejections with their HTTP status and raw body.
     static func perform(_ request: URLRequest, on session: URLSession) async throws(EngineError) -> Outcome {
         var attempt = 0
         while true {
@@ -94,8 +91,6 @@ enum HTTP {
         }
     }
 
-    /// Only genuinely transient transport failures are worth retrying; offline, DNS, connection refused,
-    /// and TLS/SSL errors fail fast so the user sees the failure immediately.
     static func isRetryable(_ error: URLError) -> Bool {
         switch error.code {
         case .timedOut, .networkConnectionLost:

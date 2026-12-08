@@ -72,7 +72,6 @@ final class Dictation {
         let app: String?
         /// The browser tab's address when the recording was made in one, for site tone rules.
         let site: String?
-        /// Parallel M4A encode task, awaited before `history.close` so retention/retry see final `hasAudio`.
         let audioSave: Task<Void, Never>?
     }
 
@@ -117,7 +116,6 @@ final class Dictation {
     func cancel() { raise(.cancel) }
     func dismissNotice() { notice = nil }
 
-    /// Reverts the terms added or updated by the most recent `.learned` notice.
     func undoLastLearned() {
         guard let undo = lastLearnedUndo else { return }
         lastLearnedUndo = nil
@@ -191,7 +189,6 @@ final class Dictation {
         notice = nil
         answers.close()
         corrections?.stop()
-        // Set before the first phase publish so a stale timestamp from an earlier take never flashes.
         recordingStarted = .now
         // A microphone that vanishes mid-recording (AirPods in the case, a USB interface unplugged) ends the
         // recording with the speech already captured.
@@ -265,8 +262,6 @@ final class Dictation {
             case .translation: .translate(to: target)
             case .ask: .ask(selection: await pendingSelection?.value ?? "")
             }
-            // Write the pending SQLite row first (sub-millisecond), then encode M4A in parallel with ASR so
-            // stop-to-paste never waits on AAC encoding while keeping crash-safe history.
             await history.openPending(HistoryEntry(id: job, created: .now, request: request, app: app,
                                                    audioSeconds: audio.duration, hasAudio: false))
             if cancelled.remove(job) != nil {
@@ -324,7 +319,6 @@ final class Dictation {
                 show(.failed(error.reason, entry: id, transcript: error.transcript))
             }
         }
-        // Delivery has already completed; finish audio persistence before closing so retention & retry see hasAudio.
         await job.audioSave?.value
         await history.close(id, transcript: transcript, outcome: outcome, retention: prefs.historyRetention)
     }
@@ -445,7 +439,6 @@ final class AnswerPanel {
     private(set) var copied = false
     var isVisible: Bool { current != nil }
 
-    /// Called when `insert()` falls back to clipboard copy instead of pasting into a live text field.
     @ObservationIgnored var onCopiedFallback: (() -> Void)?
     @ObservationIgnored private let inserter: Inserter
     @ObservationIgnored private var copiedResetTask: Task<Void, Never>?
@@ -476,8 +469,6 @@ final class AnswerPanel {
         }
     }
 
-    /// Pastes into the frontmost app. When pasting degrades to clipboard copy, surfaces clear feedback via
-    /// `onCopiedFallback` instead of silently closing.
     @discardableResult
     func insert() -> Inserter.Result? {
         guard let current else { return nil }

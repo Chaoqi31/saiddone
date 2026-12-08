@@ -57,7 +57,6 @@ public struct AudioSamples: Sendable {
             if let threshold {
                 cutoff = threshold
             } else {
-                // min(0.012, max(0.001, peakRMS * 0.12)) saturates at 0.012 as soon as any window hits 0.10 RMS.
                 let peakWin = max(1, Int(sampleRate * 0.03))
                 var peak: Float = 0
                 var i = 0

@@ -3,8 +3,6 @@ import Observation
 import SaidDoneCore
 import Security
 
-/// API keys, in one Keychain item. Read once at launch; edits debounce 300 ms before rewriting the item so typing
-/// doesn't hammer the Keychain, and `flush()` writes immediately on quit.
 @MainActor @Observable
 final class Vault {
     enum State: Equatable {
@@ -70,7 +68,6 @@ final class Vault {
         }
     }
 
-    /// Flushes any debounced Keychain edit synchronously (called before app termination so Cmd+Q never loses a key).
     func flush() {
         writeTask?.cancel()
         writeTask = nil

@@ -101,7 +101,6 @@ struct OpenAICompatible: Sendable {
         return list.compactMap { $0["id"] as? String }.sorted()
     }
 
-    /// Lightweight connection warmup; succeeds on any 2xx response from `/models`.
     func prime() async throws(EngineError) {
         _ = try await HTTP.send(request("models", method: "GET", timeout: 15), on: session)
     }

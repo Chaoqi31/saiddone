@@ -19,8 +19,6 @@ public enum ASRCleanup {
         options: [.caseInsensitive]
     )
 
-    /// Clause-bounded subtitle credit watermarks so normal speech mentioning "字幕由" / "本字幕" / "字幕志愿者"
-    /// is never mangled.
     private static let cjkWatermarkPatterns: [NSRegularExpression] = [
         "(?:^|(?<=[，,。.!！?？\\n\\s]))(?:本|中文|英文)?字幕由(?:[^，,。.!！?？\\n]|\\.(?=[A-Za-z])){1,30}?(?:提供|制作|製作|翻译|翻譯|整理)(?=$|[，,。.!！?？\\n\\s])",
         "(?:^|(?<=[，,。.!！?？\\n\\s]))(?:中文)?字幕(?:志愿者|志願者)(?:[:：\\s]+(?:[^，,。.!！?？\\n]|\\.(?=[A-Za-z])){1,20})?(?=$|[，,。.!！?？\\n\\s])",
@@ -34,8 +32,6 @@ public enum ASRCleanup {
 
     private static let multiSpace = try! NSRegularExpression(pattern: "\\s{2,}")
 
-    /// Standalone polite phrases Whisper may append on trailing silence. Stripped ONLY when they appear as a
-    /// separated trailing fragment after real content — never wiping a whole "谢谢"/"thank you" utterance.
     static let trailingPoliteCJK: [String] = ["谢谢你", "謝謝你", "谢谢", "謝謝"]
     static let trailingPoliteLatin: [String] = ["thank you", "thanks"]
 
@@ -70,8 +66,6 @@ public enum ASRCleanup {
     private static let edgePunct = CharacterSet(charactersIn: " \n\t，,。.、!！?？;；~～…")
     private static let clausePunct = CharacterSet(charactersIn: "\n，,。.、!！?？;；~～…")
 
-    /// Repeatedly peel a separated trailing polite-thanks hallucination off the end, stopping whenever removing it
-    /// would wipe the entire utterance.
     private static func stripTrailingArtifacts(_ text: String) -> String {
         var t = text
         var changed = true

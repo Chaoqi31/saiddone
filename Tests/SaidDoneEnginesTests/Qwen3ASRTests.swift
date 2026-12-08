@@ -14,12 +14,10 @@ struct Qwen3ASRTests {
     @Test func linePumpFramesChunkedLinesAndRoutesByMonotonicID() async throws {
         let pump = LinePump()
 
-        // Start waiters for two concurrent requests before data arrives.
         async let reply1 = pump.response(for: 1, waiting: 5)
         async let reply2 = pump.response(for: 2, waiting: 5)
         async let readyLine = pump.nextLine(waiting: 5)
 
-        // Feed fragmented chunks where id=2 arrives BEFORE id=1, interleaved with an unkeyed ready line.
         pump.append(Data("{\"ready\":".utf8))
         pump.append(Data("true}\n{\"id\":2,\"text\":\"sec".utf8))
         pump.append(Data("ond\"}\n{\"id\":1,\"text\":\"first\"}\n".utf8))
@@ -52,7 +50,6 @@ struct Qwen3ASRTests {
         #expect(idError == .cancelled)
         #expect(idStart.duration(to: .now) < .seconds(2))
 
-        // Late reply for cancelled id=42 must not leak to id=43.
         pump.append(Data("{\"id\":42,\"text\":\"stale\"}\n{\"id\":43,\"text\":\"fresh\"}\n".utf8))
         let fresh = try? await pump.response(for: 43, waiting: 2)
         #expect(fresh == #"{"id":43,"text":"fresh"}"#)
@@ -150,7 +147,6 @@ struct Qwen3ASRTests {
             Issue.record("expected .rejected with stderr diagnostic, got \(String(describing: error))")
         }
 
-        // Process that ignores SIGTERM and stdin EOF must still be killed via SIGKILL after grace wait.
         let stubborn = try Worker(
             executable: URL(fileURLWithPath: "/usr/bin/python3"),
             arguments: [

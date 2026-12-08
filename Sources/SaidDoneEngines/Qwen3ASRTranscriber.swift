@@ -33,7 +33,6 @@ actor Qwen3ASRTranscriber: Transcriber, LocalEngine {
 
     func load() async throws(EngineError) { _ = try await activeWorker() }
 
-    /// Stops any active or in-flight worker cleanly (close stdin, SIGTERM, brief grace wait, SIGKILL).
     func shutdown() async {
         generation &+= 1
         let pending = loading
@@ -268,7 +267,6 @@ enum QwenASRRuntime {
     }
 
     /// Reads both pipes while the process runs, so a chatty installer cannot fill a pipe and stall.
-    /// Honors task cancellation and enforces a timeout so a hung installer cannot block forever.
     static func run(_ executable: URL, _ arguments: [String], environment: [String: String]? = nil,
                     timeout: Duration = .seconds(300)) async -> CommandResult {
         if Task.isCancelled {
@@ -733,7 +731,6 @@ final class Worker: @unchecked Sendable {
     """#
 }
 
-/// Sendable one-shot timer backed by a cancellable `DispatchSourceTimer`.
 private final class CancellableTimer: @unchecked Sendable {
     private let lock = NSLock()
     private var timer: DispatchSourceTimer?
@@ -781,10 +778,6 @@ private final class CancellableTimer: @unchecked Sendable {
     }
 }
 
-/// Thread-safe JSON-line router for the worker's stdout:
-/// - Lines carrying a monotonic integer `"id"` route directly to the waiter registered for that `id`.
-/// - Un-keyed lines (such as `{"ready": true}`) route FIFO to `nextLine(waiting:)`.
-/// - Honors task cancellation immediately via `withTaskCancellationHandler` and cancels timeout timers on fulfillment.
 final class LinePump: @unchecked Sendable {
     private struct Envelope: Decodable {
         let id: Int?

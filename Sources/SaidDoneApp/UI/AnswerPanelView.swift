@@ -60,8 +60,6 @@ struct AnswerPanelView: View {
         case paragraph(String)
     }
 
-    /// Parses common block-level Markdown (headings, lists, quotes, fenced code blocks) while keeping inline syntax
-    /// for each block's text so `###` and code fences never leak raw syntax into the answer panel.
     static func parseBlocks(_ text: String) -> [MarkdownBlock] {
         let lines = text.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         var blocks: [MarkdownBlock] = []
@@ -182,7 +180,6 @@ struct AnswerPanelView: View {
         return (indent, "\(digits).", String(afterDigits.dropFirst(2)))
     }
 
-    /// Bold, italics, inline code and links; line breaks kept as the model wrote them.
     static func render(_ text: String) -> AttributedString {
         guard var attributed = try? AttributedString(
             markdown: text,

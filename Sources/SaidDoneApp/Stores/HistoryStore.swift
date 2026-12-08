@@ -31,12 +31,10 @@ actor HistoryStore {
         save(entry)
     }
 
-    /// Inserts the pending SQLite row immediately so ASR can start while M4A encoding runs concurrently.
     func openPending(_ entry: HistoryEntry) {
         save(entry)
     }
 
-    /// Encodes the recording to M4A off-actor and atomically attaches it to the pending or closed row.
     nonisolated func persistAudio(_ samples: AudioSamples, for id: JobID) async {
         let target = audioURL(id)
         let temp = target.deletingLastPathComponent().appending(path: "\(id.uuidString).tmp.m4a")

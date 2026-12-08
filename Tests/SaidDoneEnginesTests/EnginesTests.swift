@@ -158,19 +158,15 @@ struct EnginesTests {
         let endpoint = CloudEndpoint(vendor: "deepseek", baseURL: server.baseURL, model: "m1")
         let speech = SpeechSetup(.volcengine(appID: ""), key: "", proxy: nil)
 
-        // Partial/invalid key fails with 401 and must NOT poison the 60s cache.
         await engines.prewarm(EngineSetup(speech: speech, ai: AISetup(.cloud(endpoint), key: "partial", proxy: nil)))
         #expect(server.received.count == 1)
 
-        // Switching to a valid key immediately primes and succeeds (2xx).
         await engines.prewarm(EngineSetup(speech: speech, ai: AISetup(.cloud(endpoint), key: "good-1", proxy: nil)))
         #expect(server.received.count == 2)
 
-        // Same endpoint + same valid credential hits the 60s prime cache.
         await engines.prewarm(EngineSetup(speech: speech, ai: AISetup(.cloud(endpoint), key: "good-1", proxy: nil)))
         #expect(server.received.count == 2)
 
-        // Different credential on the same endpoint primes again rather than reusing the old key's entry.
         await engines.prewarm(EngineSetup(speech: speech, ai: AISetup(.cloud(endpoint), key: "good-2", proxy: nil)))
         #expect(server.received.count == 3)
     }
@@ -247,13 +243,11 @@ struct ModelFilesTests {
                                externalASR: QwenASRLocator(roots: [root.appending(path: "hub")]))
         let model = LocalModel.qwenASR(.qwen3_1_7B_8bit)
 
-        // Read-only install check must NOT create directories or symlinks on disk.
         #expect(files.isInstalled(model))
         #expect(!FileManager.default.fileExists(atPath: modelsRoot.path))
         #expect(!ModelFiles.isSymlink(files.folder(model)))
         #expect(files.qwenASRDirectory(.qwen3_1_7B_8bit)?.standardizedFileURL.path == snapshot.standardizedFileURL.path)
 
-        // Explicit adoption creates the symlink cleanly.
         #expect(files.adoptExternal(.qwen3_1_7B_8bit))
         #expect(ModelFiles.isSymlink(files.folder(model)))
         #expect(files.folder(model).resolvingSymlinksInPath().standardizedFileURL.path == snapshot.standardizedFileURL.path)

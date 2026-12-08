@@ -26,7 +26,6 @@ final class ModelLibrary {
         installed = files.installed()
     }
 
-    /// Re-scans the model folder read-only without creating directories or symlinks on disk.
     func refresh() {
         let current = files.installed()
         if current != installed { installed = current }
@@ -51,7 +50,6 @@ final class ModelLibrary {
             } catch let error as DownloadError {
                 if error != .cancelled { failures[model] = error }
             } catch is CancellationError {
-                // Cancelled cleanly.
             } catch {
                 if !Task.isCancelled { failures[model] = .failed(error.localizedDescription) }
             }

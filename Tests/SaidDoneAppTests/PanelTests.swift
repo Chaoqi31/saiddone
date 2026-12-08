@@ -14,8 +14,6 @@ private struct Bar: View {
     var body: some View { Color.red.frame(width: 300, height: height.value) }
 }
 
-/// A FloatingPanel centers accurately on first present (never shifted right by half its width), is movable by window
-/// background, and keeps its bottom edge where it was placed when content grows upward.
 @MainActor
 @Suite(.enabled(if: ProcessInfo.processInfo.environment["SAIDDONE_UI"] != nil))
 struct PanelTests {

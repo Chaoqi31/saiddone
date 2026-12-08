@@ -6,8 +6,6 @@ import SaidDoneEngines
 import Testing
 @testable import SaidDoneApp
 
-/// Dictation, the effect layer, driven through real gestures, a real session machine, real stores and a real
-/// Engines actor — everything except audio hardware and host TCC state (injected via `PermissionsModel.Probe`).
 @MainActor
 struct DictationFlowTests {
     private struct Harness {

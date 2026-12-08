@@ -2,20 +2,12 @@ import ApplicationServices
 import Foundation
 import SaidDoneCore
 
-/// Watches the field SaidDone just pasted into for 20 seconds. When the user fixes a word there ("Verso" → "Vercel"),
-/// the correction is handed to the dictionary. Prefers a small local character window via
-/// `AXStringForRangeParameterizedAttribute` (falling back to `AXValue` when unsupported) and stores only word pairs,
-/// never the field's contents.
 @MainActor
 final class CorrectionWatcher {
     struct Anchor: Equatable {
-        /// UTF-16 offset where the local window begins (nil in full-value fallback mode).
         let windowStart: Int?
-        /// UTF-16 length to read for the local window.
         let windowLength: Int
-        /// Short context immediately before the inserted text inside the window.
         let prefix: String
-        /// Short context immediately after the inserted text inside the window (empty at end of field).
         let suffix: String
     }
 
@@ -72,7 +64,6 @@ final class CorrectionWatcher {
         guard var watch else { return stop() }
         let now = Date.now
         guard now.timeIntervalSince(watch.started) <= Self.windowDuration else { return finish() }
-        // Stop polling immediately when focus disappears; if focus moved to another element, harvest edits first.
         guard let focused = Inserter.focusedElement() else { return stop() }
         if !CFEqual(focused, watch.element) { return finish() }
 
@@ -112,7 +103,6 @@ final class CorrectionWatcher {
             if !candidates.contains(inferred) { candidates.append(inferred) }
         }
 
-        // Fast path: probe a small local window via AXStringForRangeParameterizedAttribute.
         for candidate in candidates {
             let start = max(0, candidate - Self.contextMargin)
             let desiredLength = (candidate - start) + watch.insertedUTF16Length + Self.contextMargin * 2
@@ -124,7 +114,6 @@ final class CorrectionWatcher {
             return anchor
         }
 
-        // Fallback for controls that do not implement AXStringForRangeParameterizedAttribute.
         if let docLength, docLength > Self.maxFallbackValueCharacters { return nil }
         guard let full = Inserter.string(watch.element, kAXValueAttribute as String) else { return nil }
         return Self.makeAnchor(window: full, windowStart: nil, inserted: watch.inserted)
@@ -147,7 +136,6 @@ final class CorrectionWatcher {
         if !corrections.isEmpty { onLearned(corrections) }
     }
 
-    /// Builds an anchor from a window containing `inserted` (works at the end or middle of a document).
     nonisolated static func makeAnchor(window: String, windowStart: Int?, inserted: String) -> Anchor? {
         guard let range = window.range(of: inserted, options: .backwards) else { return nil }
         let before = String(window[..<range.lowerBound])
@@ -160,7 +148,6 @@ final class CorrectionWatcher {
         return Anchor(windowStart: adjustedStart, windowLength: windowLength, prefix: prefix, suffix: suffix)
     }
 
-    /// Extracts the user-edited text between `prefix` and `suffix` inside the latest window read.
     nonisolated static func extractEdited(window: String, prefix: String, suffix: String) -> String? {
         let startIndex: String.Index
         if prefix.isEmpty {

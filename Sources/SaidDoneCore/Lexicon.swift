@@ -241,9 +241,6 @@ public struct Lexicon: Codable, Equatable, Sendable {
             .filter { !$0.isEmpty }
     }
 
-    /// Single-span 2–4 char CJK proper-noun substitution inside matching surrounding context.
-    /// Requires phonetic similarity (Mandarin pinyin) so ASR mishearings ("非舒"→"飞书", "同义千文"→"通义千问")
-    /// are learned while semantic rewrites ("可以"→"不行", "火锅"→"烧烤") are rejected.
     private static func cjkCorrection(inserted: String, edited: String) -> Correction? {
         guard inserted != edited else { return nil }
         let a = Array(inserted), b = Array(edited)

@@ -71,8 +71,6 @@ final class AppRoot: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
-    /// A recording in progress is dropped rather than left muting the Mac's output, debounced saves flush cleanly,
-    /// and active local engine workers (such as Qwen3-ASR) get a bounded chance to exit before termination.
     func applicationWillTerminate(_ notification: Notification) {
         dictation.cancel()
         hotkeys.stop()
@@ -83,7 +81,6 @@ final class AppRoot: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Waits synchronously up to `timeout` for async teardown off the main actor, cancelling if it stalls.
     @discardableResult
     static func runBoundedShutdown(timeout: DispatchTimeInterval = .seconds(2),
                                    _ operation: @escaping @Sendable () async -> Void) -> Bool {
@@ -129,7 +126,6 @@ final class AppRoot: NSObject, NSApplicationDelegate {
 
     private func react() {
         Observe.track { self.settings.prefs.shortcuts } apply: { self.hotkeys.update($0) }
-        // The tap can only start once Accessibility is granted, and re-arms if it is revoked and re-granted.
         Observe.track { self.permissions.accessibility } apply: { allowed in
             if allowed { self.hotkeys.start() } else { self.hotkeys.stop() }
         }

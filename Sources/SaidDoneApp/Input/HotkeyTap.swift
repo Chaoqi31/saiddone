@@ -34,7 +34,6 @@ final class HotkeyTap {
         box = TapBox(recognizer: ShortcutRecognizer(shortcuts), gestures: continuation)
     }
 
-    /// Needs Accessibility; returns false without it. Call again once it is granted (or re-granted after revocation).
     @discardableResult
     func start() -> Bool {
         if started {
@@ -57,7 +56,6 @@ final class HotkeyTap {
         return true
     }
 
-    /// Stops and invalidates the current tap so `start()` can cleanly re-arm after Accessibility is re-granted.
     func stop() {
         guard started else { return }
         started = false
@@ -112,7 +110,6 @@ final class TapBox: Sendable {
         var source: CFRunLoopSource?
     }
 
-    /// Synchronizes tap lifecycle between the main actor (`start`/`stop`) and the tap thread (`run`/callback).
     private let runtimeBox = OSAllocatedUnfairLock<TapRuntime>(uncheckedState: TapRuntime())
 
     init(recognizer: ShortcutRecognizer, gestures: AsyncStream<Gesture>.Continuation) {
@@ -135,7 +132,6 @@ final class TapBox: Sendable {
         }
     }
 
-    /// The tap thread's body: serves the tap until `stop()` tears it down or the process ends.
     func run() {
         let loop = CFRunLoopGetCurrent()
         let setup = runtimeBox.withLockUnchecked { runtime -> (CFMachPort, CFRunLoopSource)? in

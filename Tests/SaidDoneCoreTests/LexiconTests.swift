@@ -172,7 +172,6 @@ struct LexiconTests {
         #expect(Lexicon.corrections(inserted: "用客劳得写代码", edited: "用克洛德写代码")
                 == [Correction(heard: "客劳得", meant: "克洛德")])
 
-        // General rewrites, short 1-char edits, multi-span edits, stopwords, and bare edits without context stay empty.
         #expect(Lexicon.corrections(inserted: "我觉得这个方案可以", edited: "我觉得这个方案不行").isEmpty)
         #expect(Lexicon.corrections(inserted: "明天一起吃火锅吧", edited: "明天一起吃烧烤吧").isEmpty)
         #expect(Lexicon.corrections(inserted: "今天天气很好，去散步", edited: "今天心情不错，去跑步").isEmpty)

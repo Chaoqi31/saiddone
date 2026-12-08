@@ -122,7 +122,6 @@ struct BrandMark: View {
     }
 }
 
-/// Names and icons of other apps, by bundle identifier (cached to avoid repeated LaunchServices lookups on re-render).
 @MainActor
 enum Apps {
     private static var names: [String: String] = [:]

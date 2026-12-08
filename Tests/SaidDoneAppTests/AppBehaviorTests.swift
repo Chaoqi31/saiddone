@@ -7,8 +7,6 @@ import SaidDoneEngines
 import Testing
 @testable import SaidDoneApp
 
-// MARK: - PermissionsModel
-
 @MainActor
 struct PermissionsModelTests {
     @Test func injectedProbeReflectsPermissionsWithoutPollingOrHostTCC() {
@@ -54,11 +52,9 @@ struct PermissionsModelTests {
         )
         let model = PermissionsModel(probe: probe)
 
-        // First click: triggers only the system prompt, not System Settings simultaneously.
         model.requestAccessibility()
         #expect(log.withLock { $0 } == ["prompt"])
 
-        // Second click: opens Privacy → Accessibility directly.
         model.requestAccessibility()
         #expect(log.withLock { $0 } == ["prompt", "open:Privacy_Accessibility"])
     }
@@ -88,8 +84,6 @@ struct PermissionsModelTests {
         #expect(state.withLock { $0.events } == ["request", "open:Privacy_Microphone"])
     }
 }
-
-// MARK: - BrowserSite AX URL & Parent Walk
 
 struct BrowserSiteTests {
     private final class MockAXNode {
@@ -122,7 +116,6 @@ struct BrowserSiteTests {
         let cfURL = CFURLCreateWithString(kCFAllocatorDefault, "https://github.com/Chaoqi31/saiddone/pulls" as CFString, nil)!
         let webArea = MockAXNode(role: "AXWebArea", url: cfURL)
         var node = webArea
-        // Build 8 nested DOM layers below AXWebArea.
         for _ in 0..<8 {
             node = MockAXNode(role: "AXGroup", parent: node)
         }
@@ -140,7 +133,6 @@ struct BrowserSiteTests {
     }
 
     @Test func findURLWalksPastBlankIframeAndFallsBackToWindowBeyondMaxDepth() {
-        // Iframe case: inner AXWebArea has about:blank, outer AXWebArea has real URL.
         let outerWeb = MockAXNode(role: "AXWebArea", url: "https://mail.google.com/mail/u/0/#inbox")
         let innerWeb = MockAXNode(role: "AXWebArea", url: "about:blank", parent: outerWeb)
         let editor = MockAXNode(role: "AXTextArea", parent: innerWeb)
@@ -154,7 +146,6 @@ struct BrowserSiteTests {
         )
         #expect(iframeFound == "https://mail.google.com/mail/u/0/#inbox")
 
-        // Deep chain (>12 hops) with URL only on the window's AXDocument.
         let window = MockAXNode(role: "AXWindow", document: "https://docs.swift.org/swift-book/")
         var deep = MockAXNode(role: "AXGroup")
         for _ in 0..<15 {
@@ -172,8 +163,6 @@ struct BrowserSiteTests {
         #expect(fallbackFound == "https://docs.swift.org/swift-book/")
     }
 }
-
-// MARK: - Inserter & Pasteboard Safety
 
 @MainActor
 struct InserterBehaviorTests {
@@ -201,14 +190,12 @@ struct InserterBehaviorTests {
     }
 
     @Test func editableRoleClassificationDistinguishesEditorsFromFinderAndPDF() {
-        // Editable controls
         #expect(Inserter.isEditableElement(role: "AXTextField", subrole: nil, editableFlag: nil, valueSettable: false, selectedTextSettable: false))
         #expect(Inserter.isEditableElement(role: "AXTextArea", subrole: nil, editableFlag: nil, valueSettable: false, selectedTextSettable: false))
         #expect(Inserter.isEditableElement(role: "AXGroup", subrole: nil, editableFlag: true, valueSettable: false, selectedTextSettable: false))
         #expect(Inserter.isEditableElement(role: "AXWebArea", subrole: nil, editableFlag: true, valueSettable: false, selectedTextSettable: false))
         #expect(Inserter.isEditableElement(role: "AXCustomControl", subrole: nil, editableFlag: nil, valueSettable: true, selectedTextSettable: false))
 
-        // Non-editable windows (Finder, Preview PDF, read-only web pages, sliders/checkboxes)
         #expect(!Inserter.isEditableElement(role: "AXOutline", subrole: nil, editableFlag: nil, valueSettable: true, selectedTextSettable: false))
         #expect(!Inserter.isEditableElement(role: "AXScrollArea", subrole: nil, editableFlag: nil, valueSettable: false, selectedTextSettable: false))
         #expect(!Inserter.isEditableElement(role: "AXStaticText", subrole: nil, editableFlag: nil, valueSettable: false, selectedTextSettable: false))
@@ -227,7 +214,6 @@ struct InserterBehaviorTests {
             isTrusted: { true },
             hasEditableTarget: { true },
             sendPaste: {
-                // Simulates target app reading the promised string on ⌘V.
                 if let text = pb.string(forType: .string) { received.append(text) }
             },
             restoreGraceAfterRead: .milliseconds(80),
@@ -236,11 +222,9 @@ struct InserterBehaviorTests {
 
         #expect(inserter.paste("first utterance") == .pasted)
         try await Task.sleep(for: .milliseconds(25))
-        // Second paste arrives inside the first paste's restore window.
         #expect(inserter.paste("second utterance") == .pasted)
         #expect(received == ["first utterance", "second utterance"])
 
-        // Wait for the second paste's restore window to finish.
         try await Task.sleep(for: .milliseconds(200))
         #expect(pb.string(forType: .string) == "user original clipboard")
         #expect(pb.data(forType: PasteboardSnapshot.autoGeneratedType) != nil)
@@ -333,8 +317,6 @@ struct InserterBehaviorTests {
     }
 }
 
-// MARK: - CorrectionWatcher Local Window Anchoring
-
 struct CorrectionWatcherTests {
     @Test func midDocumentAnchorExtractsEditedSliceWithoutFullDocumentMatch() {
         let window = "header text before. deploy to Verso now. trailing paragraph after."
@@ -355,8 +337,6 @@ struct CorrectionWatcherTests {
         #expect(Lexicon.corrections(inserted: inserted, edited: extracted!) == [Correction(heard: "Verso", meant: "Vercel")])
     }
 }
-
-// MARK: - SettingsStore First-Run, Debounce, Dictionary Backup & AnswerPanel Markdown
 
 @MainActor
 struct FirstRunAndPolishTests {
@@ -379,7 +359,6 @@ struct FirstRunAndPolishTests {
         #expect(usStore.prefs.spokenLanguage == .fixed(.english))
         #expect(usStore.prefs.translationTarget == .chinese)
 
-        // Existing settings file on disk overrides firstRun defaults.
         usStore.prefs.downloadMirror = true
         let reloaded = SettingsStore(url: usURL, languages: ["en-US"], region: "US")
         #expect(reloaded.prefs.downloadMirror == true)
@@ -389,7 +368,6 @@ struct FirstRunAndPolishTests {
         let url = try temporaryDirectory().appending(path: "settings.json")
         let store = SettingsStore(url: url, languages: ["en-US"], region: "US", debounce: .milliseconds(120))
         store.prefs.personalization.profile = "iOS developer"
-        // Not written synchronously before debounce elapses.
         #expect(!FileManager.default.fileExists(atPath: url.path))
 
         store.flush()
@@ -461,8 +439,6 @@ struct FirstRunAndPolishTests {
         #expect(!panel.copied)
     }
 }
-
-// MARK: - Recorder State Transitions & Races
 
 @MainActor
 struct RecorderStateTests {
@@ -557,7 +533,6 @@ struct RecorderStateTests {
         #expect(recorder.state == .starting)
         #expect(backend.pendingCount == 1)
 
-        // Attempt to start settings meter while recording is still negotiating Bluetooth.
         recorder.startMeter(.automatic)
         try await Task.sleep(for: .milliseconds(25))
         #expect(backend.pendingCount == 1, "startMeter must not start a second open or cancel an in-flight recording")
@@ -567,7 +542,6 @@ struct RecorderStateTests {
         _ = try await recordingTask.value
         #expect(recorder.state == .recording)
 
-        // Simulate unrecoverable route loss during active recording.
         var lostCount = 0
         recorder.onCaptureLost = { lostCount += 1 }
         call?.onCaptureLost(call?.generation ?? 0)
@@ -589,7 +563,6 @@ struct RecorderStateTests {
         recorder.discard()
         #expect(recorder.state == .idle)
 
-        // Even if the stale backend start reports `.started` late, recorder stays `.idle`.
         backend.resolveNext(with: .started)
         _ = try await recordingTask.value
         #expect(recorder.state == .idle)

@@ -247,8 +247,6 @@ final class FloatingPanel: NSPanel {
         super.setFrame(rect, display: flag)
     }
 
-    /// On the screen with the pointer, where the user is looking. Re-centers on the mouse screen whenever hidden and
-    /// presented again, and waits for the first non-zero layout if content hasn't been measured yet.
     func present(at placement: Placement) {
         let mouse = NSEvent.mouseLocation
         guard let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) ?? NSScreen.main

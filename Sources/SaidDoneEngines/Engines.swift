@@ -13,7 +13,6 @@ public struct SpeechSetup: Hashable, Sendable {
     public let engine: SpeechEngine
     public let key: String
     public let proxy: Proxy?
-    /// Original proxy preserved for one-time runtime setup (e.g. `uv pip install` for Qwen3-ASR) without affecting equality.
     let runtimeProxy: Proxy?
 
     public init(_ engine: SpeechEngine, key: String, proxy: Proxy?) {
@@ -82,7 +81,6 @@ public struct EngineSetup: Hashable, Sendable {
     }
 }
 
-/// Keeps a `DispatchSourceMemoryPressure` handle sendable across `actor Engines` init/deinit.
 private final class MemoryPressureMonitor: @unchecked Sendable {
     private let source: DispatchSourceMemoryPressure
 
@@ -334,8 +332,6 @@ public actor Engines {
         return session
     }
 
-    /// At most once a minute per `(endpoint, credential, proxy)` on 2xx success: an idle connection stays open
-    /// about that long, while failed probes (e.g. partial API key while typing) never poison the cache.
     private func prime(_ endpoint: CloudEndpoint, key: String, proxy: Proxy?) async {
         let cacheKey = PrimeKey(baseURL: endpoint.baseURL, key: key, proxy: proxy)
         let now = ContinuousClock.now
@@ -346,7 +342,6 @@ public actor Engines {
             try await transport(endpoint, key: key, proxy: proxy).prime()
             primed[cacheKey] = ContinuousClock.now
         } catch {
-            // Do not cache failed primes so editing credentials or regaining connectivity retries immediately.
         }
     }
 }

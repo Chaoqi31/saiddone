@@ -50,14 +50,10 @@ final class Recorder {
 
     @ObservationIgnored private let backend: any RecorderBackend
     @ObservationIgnored private let isAuthorized: @MainActor () -> Bool
-    /// Holds the CoreAudio property listener until `Recorder` is deallocated, cleaning it up in `deinit`.
     @ObservationIgnored private var deviceListener: DeviceListener?
     @ObservationIgnored private var capture: Capture?
     @ObservationIgnored private var meterTask: Task<Void, Never>?
-    /// Distinguishes an in-flight recording open from a settings meter open while `state == .starting`.
     @ObservationIgnored private var startingForRecording = false
-    /// Bumped on every open or teardown. An open that finishes after a newer stop or open sees an obsolete
-    /// generation and is dropped instead of resurrecting a recording the user already stopped.
     @ObservationIgnored private var generation = 0
 
     convenience init() {
@@ -111,7 +107,6 @@ final class Recorder {
 
     func discard() { stopEngine() }
 
-    /// The settings meter: levels without keeping audio. A recording (or one starting) always owns the microphone.
     func startMeter(_ choice: MicrophoneChoice) {
         guard !ownsRecording else { return }
         meterTask?.cancel()
@@ -143,7 +138,6 @@ final class Recorder {
 
     // MARK: - Engine
 
-    /// Marks any prior session obsolete, notifies the backend synchronously, and transitions into `.starting`.
     private func beginTransition(forRecording: Bool) -> Int {
         let previous = generation
         generation &+= 1
@@ -155,8 +149,6 @@ final class Recorder {
         return generation
     }
 
-    /// Opens the microphone without blocking the main thread. Returns once the engine is running, or once a newer
-    /// stop/open has made this attempt obsolete.
     private func listen(_ choice: MicrophoneChoice, keep: Bool, generation targetGeneration: Int) async throws(CaptureError) -> Bool {
         guard isAuthorized() else {
             if generation == targetGeneration {
@@ -303,7 +295,6 @@ final class Recorder {
     }
 }
 
-/// Registers CoreAudio input-device property listeners and removes them cleanly on `deinit`.
 private final class DeviceListener: @unchecked Sendable {
     private let block: AudioObjectPropertyListenerBlock
 
@@ -334,15 +325,12 @@ private final class DeviceListener: @unchecked Sendable {
     }
 }
 
-/// Confines `AVAudioEngine` strictly to a dedicated serial `audioQueue`, eliminating main-thread deadlocks on
-/// Bluetooth headsets and cross-isolation races during route changes.
 private final class AudioEngineController: RecorderBackend, @unchecked Sendable {
     /// Every engine mutation goes here. `inputNode` on AirPods waits for a main-thread audio callback; calling it
     /// on the main thread deadlocks the whole app, including launch.
     private let queue = DispatchQueue(label: "com.saiddone.recorder.audio", qos: .userInitiated)
     private let cancelledUpTo = OSAllocatedUnfairLock(initialState: 0)
 
-    // Confined strictly to `queue`:
     private var engine: AVAudioEngine?
     private var capture: Capture?
     private var routeObserver: NSObjectProtocol?
@@ -474,7 +462,6 @@ private final class AudioEngineController: RecorderBackend, @unchecked Sendable 
                     return
                 }
             } catch {
-                // Retry at the next backoff step while the device finishes route renegotiation.
             }
             self.attemptRouteRecoveryLocked(for: generation, step: step + 1)
         }

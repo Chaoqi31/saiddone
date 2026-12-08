@@ -172,7 +172,6 @@ public struct Personalization: Codable, Equatable, Sendable {
             candidate = trimmed
         } else {
             guard !trimmed.hasPrefix("/") else { return nil }
-            // Reject non-hierarchical schemes ("mailto:a@b.com", "about:blank") while allowing "host:port/path".
             if let colon = trimmed.firstIndex(of: ":") {
                 let before = trimmed[..<colon]
                 let after = trimmed[trimmed.index(after: colon)...]

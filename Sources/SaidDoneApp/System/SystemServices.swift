@@ -62,7 +62,6 @@ enum BrowserSite {
         "company.thebrowser.Browser", "com.operasoftware.Opera", "com.vivaldi.Vivaldi", "org.chromium.Chromium",
     ]
 
-    /// Parses an AX URL attribute value (`CFURL`, `NSURL`, `URL`, or `String`) into an `http(s)` URL string.
     nonisolated static func httpURL(from value: Any?) -> String? {
         guard let raw = Inserter.urlString(from: value)?.trimmingCharacters(in: .whitespacesAndNewlines),
               raw.hasPrefix("http://") || raw.hasPrefix("https://")
@@ -70,8 +69,6 @@ enum BrowserSite {
         return raw
     }
 
-    /// Walks up `parent` up to `maxDepth` hops looking for an `http(s)` URL on `AXURL` or `AXDocument` (hitting
-    /// `AXWebArea` for Chromium and WebKit), then checks `window` as a final fallback.
     nonisolated static func findURL<Node>(
         startingAt start: Node,
         maxDepth: Int = maxParentWalk,
@@ -86,7 +83,6 @@ enum BrowserSite {
         while let node = current, hops <= maxDepth {
             if let url = httpURL(from: urlValue(node)) { return url }
             if let doc = httpURL(from: documentValue(node)) { return doc }
-            // Keep walking past an iframe AXWebArea without an http(s) URL (e.g. about:blank), up to maxDepth.
             _ = role(node)
             hops += 1
             current = parent(node)
@@ -129,9 +125,6 @@ enum Sounds {
     }
 }
 
-// MARK: - Notification observer token
-
-/// Removes a `NotificationCenter` block observer automatically on `deinit` (safe under Swift 6 `nonisolated deinit`).
 final class NotificationObserverToken: @unchecked Sendable {
     private let center: NotificationCenter
     private let token: NSObjectProtocol

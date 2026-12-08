@@ -10,7 +10,6 @@ import SaidDoneEngines
 /// is still missing (macOS sends no notification when it is granted).
 @MainActor @Observable
 final class PermissionsModel {
-    /// System permission & settings probes; injectable so tests stay 100% deterministic regardless of host TCC state.
     struct Probe: Sendable {
         var microphone: @Sendable () -> AVAuthorizationStatus
         var accessibility: @Sendable () -> Bool
@@ -142,7 +141,6 @@ final class PermissionsModel {
     }
 }
 
-/// Holds the Accessibility polling task and cancels it cleanly on `deinit` (safe under Swift 6 `nonisolated deinit`).
 private final class PollingTask: @unchecked Sendable {
     private let task = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
 

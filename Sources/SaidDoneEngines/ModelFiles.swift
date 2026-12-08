@@ -7,7 +7,6 @@ import SaidDoneCore
 public struct ModelFiles: Sendable {
     /// Hugging Face snapshot layout: `<root>/models/<repo id>/…`.
     public let root: URL
-    /// Reuse a Qwen3-ASR snapshot that is already in another local Hugging Face cache, instead of downloading it again.
     let adoptsExternalModels: Bool
     let externalASR: QwenASRLocator
 
@@ -36,7 +35,6 @@ public struct ModelFiles: Sendable {
         return FileManager.default.fileExists(atPath: marker(model).path)
     }
 
-    /// The directory mlx-audio should load, resolved read-only without mutating the filesystem.
     func qwenASRDirectory(_ model: QwenASRModel) -> URL? {
         let localModel = LocalModel.qwenASR(model)
         let folder = folder(localModel)
@@ -157,7 +155,6 @@ public struct ModelFiles: Sendable {
 
     public func remove(_ model: LocalModel) throws {
         if case let .qwenASR(asr) = model {
-            // Remember the removal. Otherwise the next install check resolves the external snapshot straight back.
             let dismissed = dismissedMarker(asr)
             try FileManager.default.createDirectory(at: dismissed.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data().write(to: dismissed, options: .atomic)
@@ -351,7 +348,6 @@ struct QwenASRLocator: Sendable {
                 includingPropertiesForKeys: nil) {
                 ordered.append(contentsOf: found)
             }
-            // Also allow direct repo layout under an explicit cache override (`<root>/<org>/<model>`).
             ordered.append(root.appending(path: repoID, directoryHint: .isDirectory))
             for directory in ordered where ModelFiles.hasWeights(directory) {
                 return directory
