@@ -17,19 +17,50 @@ public struct RecognitionHints: Equatable, Sendable {
     /// so a plain sentence in the spoken language that uses the terms steers all three: Simplified rather than
     /// Traditional characters, "bug" rather than "Book". A bare word list or a colon-led glossary leaks its
     /// punctuation into the transcript instead.
+    /// Bounded safely below Whisper's 224-token prompt window (preserving highest-priority terms first, since
+    /// Whisper truncates overflowing prompts from the front).
+    private static let maxPromptCharacters = 200
+    private static let maxPromptUTF8Bytes = 360
+
     public var prompt: String? {
-        let terms = vocabulary.filter { !$0.isEmpty }
-        func list(_ separator: String, _ last: String) -> String {
-            terms.count < 2 ? terms.joined() : terms.dropLast().joined(separator: separator) + last + terms.last!
+        let terms = vocabulary
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        func join(_ items: [String], _ separator: String, _ last: String) -> String {
+            items.count < 2 ? items.joined() : items.dropLast().joined(separator: separator) + last + items.last!
         }
-        switch language?.rawValue {
-        case "zh":
-            return terms.isEmpty ? "以下是普通话的句子。" : "我们刚才聊到了 \(list("、", " 和 "))。"
-        case "en":
-            return terms.isEmpty ? nil : "We just talked about \(list(", ", " and "))."
-        default:
-            return terms.isEmpty ? nil : terms.joined(separator: ", ") + "."
+        func render(_ items: [String]) -> String? {
+            switch language?.rawValue {
+            case "zh":
+                return items.isEmpty ? "以下是普通话的句子。" : "我们刚才聊到了 \(join(items, "、", " 和 "))。"
+            case "en":
+                return items.isEmpty ? nil : "We just talked about \(join(items, ", ", " and "))."
+            case "ja":
+                return items.isEmpty ? nil : "先ほど \(join(items, "、", " と ")) について話しました。"
+            case "ko":
+                return items.isEmpty ? nil : "방금 \(join(items, ", ", " 및 "))에 대해 이야기했습니다."
+            case "es":
+                return items.isEmpty ? nil : "Acabamos de hablar sobre \(join(items, ", ", " y "))."
+            case "fr":
+                return items.isEmpty ? nil : "Nous venons de parler de \(join(items, ", ", " et "))."
+            case "de":
+                return items.isEmpty ? nil : "Wir haben gerade über \(join(items, ", ", " und ")) gesprochen."
+            default:
+                return items.isEmpty ? nil : "We just talked about \(join(items, ", ", " and "))."
+            }
         }
+        var selected: [String] = []
+        for term in terms {
+            let candidate = selected + [term]
+            if let rendered = render(candidate),
+               rendered.count <= Self.maxPromptCharacters,
+               rendered.utf8.count <= Self.maxPromptUTF8Bytes {
+                selected = candidate
+            } else {
+                break
+            }
+        }
+        return render(selected)
     }
 }
 
@@ -143,7 +174,8 @@ public struct JobContext: Equatable, Sendable {
 
 /// How long the AI step may take before the job fails with a timeout. Not a setting.
 public enum Budget {
-    public static func ai(local: Bool, audio: Duration) -> Duration {
+    public static func ai(local: Bool, audio: Duration, request: Request = .dictate) -> Duration {
+        if case .ask = request { return local ? .seconds(60) : .seconds(30) }
         if local { return .seconds(30) }
         return max(.seconds(8), .seconds(6) + audio * 0.3)
     }
@@ -207,7 +239,7 @@ public struct Pipeline: Sendable {
             parse = { Self.output(Translate.parse($0, source: transcript)) }
         case let .ask(selection):
             var hits: [SearchHit] = []
-            if selection.isEmpty {
+            if selection.isEmpty, !(search is NoSearch) {
                 // A search that names no site can be answered inline from fresh results. A named site is a
                 // request to go there; that stays below, as does the fallback when search finds nothing.
                 let query = AskIntent.parse(transcript).flatMap { $0.site == nil ? $0.query : nil }

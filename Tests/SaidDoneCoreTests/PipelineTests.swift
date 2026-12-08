@@ -136,10 +136,13 @@ struct PipelineTests {
     @Test func cancellingTheJobEndsItPromptly() async {
         let chat = ScriptedChat([.success("late")], delay: .seconds(5))
         let pipeline = Pipeline(transcriber: StubTranscriber(result: .success("hello there")), chat: chat)
+        let (stages, continuation) = AsyncStream<Stage>.makeStream()
         let task = Task { () async throws(PipelineFailure) -> PipelineResult in
-            try await pipeline.run(speech, .dictate, JobContext(), budget: .seconds(30))
+            try await pipeline.run(speech, .dictate, JobContext(), budget: .seconds(30)) { stage in
+                continuation.yield(stage)
+            }
         }
-        try? await Task.sleep(for: .milliseconds(50))
+        for await stage in stages where stage == .polishing { break }
         task.cancel()
         do {
             _ = try await task.value
@@ -204,11 +207,51 @@ struct PipelineTests {
         #expect(try answer.get().output == .answer("It means X."))
     }
 
-    @Test func budgetScalesWithAudioForCloudOnly() {
+    @Test func shortRealRepliesAndPoliteThanksAreNotSwallowed() async throws {
+        for phrase in ["好", "好啊", "那就好啊", "谢谢", "Thank you."] {
+            let (result, chat) = await run(heard: phrase, replies: [.success(phrase)])
+            #expect(try result.get().output == .insert(phrase))
+            #expect(chat.prompts.count == 1)
+        }
+    }
+
+    @Test func noSearchNeverReportsSearchingStage() async throws {
+        let stages = StageRecorder()
+        let pipeline = Pipeline(transcriber: StubTranscriber(result: .success("今天上海天气怎么样")),
+                                chat: ScriptedChat([.success("ANSWER:\n晴。")] ),
+                                search: NoSearch())
+        let result = try await pipeline.run(speech, .ask(selection: ""), JobContext(), budget: nil) {
+            stages.append($0)
+        }
+        #expect(result.output == .answer("晴。"))
+        #expect(!stages.values.contains(.searching))
+        #expect(stages.values == [.transcribing, .answering])
+
+        let withSearchStages = StageRecorder()
+        let withSearch = Pipeline(transcriber: StubTranscriber(result: .success("今天上海天气怎么样")),
+                                  chat: ScriptedChat([.success("ANSWER:\n晴。")] ),
+                                  search: ScriptedSearch(.success([])))
+        _ = try await withSearch.run(speech, .ask(selection: ""), JobContext(), budget: nil) {
+            withSearchStages.append($0)
+        }
+        #expect(withSearchStages.values == [.transcribing, .searching, .answering])
+    }
+
+    @Test func budgetScalesWithAudioForCloudOnlyAndExtendsForAsk() {
         #expect(Budget.ai(local: true, audio: .seconds(60)) == .seconds(30))
         #expect(Budget.ai(local: false, audio: .seconds(1)) == .seconds(8))
         #expect(Budget.ai(local: false, audio: .seconds(60)) == .seconds(24))
+        #expect(Budget.ai(local: false, audio: .seconds(60), request: .translate(to: .english)) == .seconds(24))
+        #expect(Budget.ai(local: true, audio: .seconds(2), request: .ask(selection: "")) == .seconds(60))
+        #expect(Budget.ai(local: false, audio: .seconds(2), request: .ask(selection: "hi")) == .seconds(30))
     }
+}
+
+private final class StageRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [Stage] = []
+    func append(_ stage: Stage) { lock.withLock { items.append(stage) } }
+    var values: [Stage] { lock.withLock { items } }
 }
 
 /// Random engine behaviors through the real pipeline: every job must terminate, a success always carries the

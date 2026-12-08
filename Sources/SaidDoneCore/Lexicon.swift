@@ -63,29 +63,33 @@ public struct Lexicon: Codable, Equatable, Sendable {
     /// replacement is never itself replaced. ASCII matches whole words only; CJK has no word boundaries and matches
     /// anywhere. The longest variant wins where two overlap.
     public func correct(_ text: String) -> String {
-        var seen: Set<String> = []
-        var rules: [(from: String, to: String)] = []
+        var replacements: [String: String] = [:]
+        var literals: [String] = []
         for term in terms {
             var sources = term.origin == .manual ? term.misheard : []
             if term.fixesCasing { sources.append(term.text) }
-            for source in sources where seen.insert(source.lowercased()).inserted {
-                rules.append((source, term.text))
+            for source in sources {
+                let key = source.lowercased()
+                if replacements[key] == nil {
+                    replacements[key] = term.text
+                    literals.append(source)
+                }
             }
         }
-        guard !rules.isEmpty else { return text }
-        rules.sort { $0.from.count > $1.from.count }
-        let pattern = rules.map { "(" + Self.bounded($0.from) + ")" }.joined(separator: "|")
+        guard !literals.isEmpty else { return text }
+        literals.sort { $0.count > $1.count }
+        let pattern = "(?:" + literals.map(Self.bounded).joined(separator: "|") + ")"
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return text }
 
         let source = text as NSString
         var result = ""
+        result.reserveCapacity(text.utf8.count)
         var cursor = 0
         for match in regex.matches(in: text, range: NSRange(location: 0, length: source.length)) {
-            guard let group = (1...rules.count).first(where: { match.range(at: $0).location != NSNotFound }) else {
-                continue
-            }
+            let matched = source.substring(with: match.range)
+            guard let replacement = replacements[matched.lowercased()] else { continue }
             result += source.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
-            result += rules[group - 1].to
+            result += replacement
             cursor = NSMaxRange(match.range)
         }
         return result + source.substring(from: cursor)
@@ -175,19 +179,26 @@ public struct Lexicon: Codable, Equatable, Sendable {
     }
 
     /// Word swaps between what was inserted and what the user left after editing it. Only confident, term-like
-    /// changes count: the same number of Latin words swapped one for one (at most 5), where the new spelling has a
-    /// capital or a digit ("Verso" → "Vercel"). "their" → "there" is an edit, not a term.
+    /// changes count: one-for-one Latin swaps (at most 5) where the new spelling has a capital or digit
+    /// ("Verso" → "Vercel"), casing fixes ("github" → "GitHub"), and single-span 2–4 char CJK proper-noun
+    /// phonetic substitutions in matching surrounding context ("非舒" → "飞书"). General rewrites are ignored.
     public static func corrections(inserted: String, edited: String) -> [Correction] {
         let before = latinWords(inserted), after = latinWords(edited)
         let beforeSet = Set(before.map { $0.lowercased() }), afterSet = Set(after.map { $0.lowercased() })
         let removed = before.filter { !afterSet.contains($0.lowercased()) }
         let added = after.filter { !beforeSet.contains($0.lowercased()) }
-        guard !removed.isEmpty, removed.count == added.count, removed.count <= 5 else {
-            return casingFixes(before, after)
+        var found: [Correction]
+        if !removed.isEmpty, removed.count == added.count, removed.count <= 5 {
+            found = zip(removed, added)
+                .filter { heard, meant in heard.count >= 2 && meant.contains { $0.isUppercase || $0.isNumber } }
+                .map { Correction(heard: $0, meant: $1) } + casingFixes(before, after)
+        } else {
+            found = casingFixes(before, after)
         }
-        return zip(removed, added)
-            .filter { heard, meant in heard.count >= 2 && meant.contains { $0.isUppercase || $0.isNumber } }
-            .map { Correction(heard: $0, meant: $1) } + casingFixes(before, after)
+        if found.isEmpty, let cjk = cjkCorrection(inserted: inserted, edited: edited) {
+            found.append(cjk)
+        }
+        return found
     }
 
     // MARK: - Private
@@ -228,6 +239,98 @@ public struct Lexicon: Codable, Equatable, Sendable {
         return latinWord.matches(in: text, range: NSRange(location: 0, length: source.length))
             .map { source.substring(with: $0.range).trimmingCharacters(in: CharacterSet(charactersIn: ".-")) }
             .filter { !$0.isEmpty }
+    }
+
+    /// Single-span 2–4 char CJK proper-noun substitution inside matching surrounding context.
+    /// Requires phonetic similarity (Mandarin pinyin) so ASR mishearings ("非舒"→"飞书", "同义千文"→"通义千问")
+    /// are learned while semantic rewrites ("可以"→"不行", "火锅"→"烧烤") are rejected.
+    private static func cjkCorrection(inserted: String, edited: String) -> Correction? {
+        guard inserted != edited else { return nil }
+        let a = Array(inserted), b = Array(edited)
+        var prefix = 0
+        while prefix < a.count, prefix < b.count, a[prefix] == b[prefix] { prefix += 1 }
+        var suffix = 0
+        while suffix < (a.count - prefix), suffix < (b.count - prefix),
+              a[a.count - 1 - suffix] == b[b.count - 1 - suffix] {
+            suffix += 1
+        }
+        let heardChars = a[prefix ..< (a.count - suffix)]
+        let meantChars = b[prefix ..< (b.count - suffix)]
+        guard (2...4).contains(heardChars.count),
+              (2...4).contains(meantChars.count),
+              abs(heardChars.count - meantChars.count) <= 1,
+              heardChars.allSatisfy(isCJK),
+              meantChars.allSatisfy(isCJK)
+        else { return nil }
+
+        let contextChars = a[..<prefix].filter(\.isLetter).count + a[(a.count - suffix)...].filter(\.isLetter).count
+        guard contextChars >= 2 else { return nil }
+
+        let heard = String(heardChars), meant = String(meantChars)
+        guard !cjkStopWords.contains(meant), !cjkStopWords.contains(heard) else { return nil }
+        guard phoneticallySimilar(heard, meant) else { return nil }
+        return Correction(heard: heard, meant: meant)
+    }
+
+    private static let cjkStopWords: Set<String> = [
+        "因为", "以为", "所以", "但是", "如果", "虽然", "不过", "而且", "或者", "还是",
+        "已经", "应该", "必须", "必需", "可以", "不能", "没有", "不是", "就是", "什么",
+        "怎么", "为什么", "时候", "这个", "那个", "这些", "那些", "我们", "你们", "他们",
+        "自己", "现在", "今天", "明天", "昨天", "一直", "一致", "一下", "一点", "一些",
+        "一起", "一样", "权利", "权力",
+    ]
+
+    private static func isCJK(_ character: Character) -> Bool {
+        guard let scalar = character.unicodeScalars.first, character.unicodeScalars.count == 1 else { return false }
+        switch scalar.value {
+        case 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xF900...0xFAFF, 0x20000...0x2FA1F:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func phoneticallySimilar(_ a: String, _ b: String) -> Bool {
+        guard let pa = normalizedPinyin(a), let pb = normalizedPinyin(b) else { return false }
+        let dist = editDistance(Array(pa.utf8), Array(pb.utf8))
+        let maxLen = max(pa.utf8.count, pb.utf8.count)
+        guard maxLen > 0 else { return false }
+        return Double(maxLen - dist) / Double(maxLen) >= 0.65
+    }
+
+    private static func normalizedPinyin(_ text: String) -> String? {
+        guard let latin = text.applyingTransform(.toLatin, reverse: false)?
+            .applyingTransform(.stripDiacritics, reverse: false)?
+            .lowercased()
+        else { return nil }
+        let syllables = latin.split(whereSeparator: \.isWhitespace).map { raw -> String in
+            var s = String(raw)
+            for (from, to) in [("zh", "z"), ("ch", "c"), ("sh", "s")] where s.hasPrefix(from) {
+                s = to + s.dropFirst(from.count)
+                break
+            }
+            for (from, to) in [("ing", "in"), ("eng", "en"), ("ang", "an")] where s.hasSuffix(from) {
+                s = String(s.dropLast(from.count)) + to
+                break
+            }
+            return s
+        }
+        let joined = syllables.joined()
+        return joined.isEmpty ? nil : joined
+    }
+
+    private static func editDistance(_ a: [UInt8], _ b: [UInt8]) -> Int {
+        var prev = Array(0...b.count)
+        var curr = [Int](repeating: 0, count: b.count + 1)
+        for i in 1...a.count {
+            curr[0] = i
+            for j in 1...b.count {
+                let cost = a[i - 1] == b[j - 1] ? 0 : 1
+                curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+            }
+            swap(&prev, &curr)
+        }
+        return prev[b.count]
     }
 
     /// Constrains a side to a word boundary only when that edge is an ASCII word character, so "c++" still

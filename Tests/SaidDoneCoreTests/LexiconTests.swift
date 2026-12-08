@@ -83,8 +83,34 @@ struct LexiconTests {
         #expect(prompt(.chinese, []) == "以下是普通话的句子。")
         #expect(prompt(.english, ["API", "bug"]) == "We just talked about API and bug.")
         #expect(prompt(.english, [""]) == nil)
-        #expect(prompt("ja", ["API", "bug"]) == "API, bug.")
+        #expect(prompt("ja", ["API", "bug"]) == "先ほど API と bug について話しました。")
+        #expect(prompt("pt", ["API", "bug"]) == "We just talked about API and bug.")
+        #expect(prompt(nil, ["API", "bug"]) == "We just talked about API and bug.")
         #expect(prompt(nil, []) == nil)
+    }
+
+    @Test func recognitionPromptCapsLengthPreservingTopPriorityTerms() throws {
+        let manyChinese = (1...80).map { "专有名词编号\($0)" }
+        let zhPrompt = try #require(RecognitionHints(language: .chinese, vocabulary: manyChinese).prompt)
+        #expect(zhPrompt.count <= 200)
+        #expect(zhPrompt.utf8.count <= 360)
+        #expect(zhPrompt.contains("专有名词编号1"))
+        #expect(!zhPrompt.contains("专有名词编号80"))
+
+        let manyEnglish = (1...80).map { "ServiceName\($0)" }
+        let enPrompt = try #require(RecognitionHints(language: .english, vocabulary: manyEnglish).prompt)
+        #expect(enPrompt.count <= 200)
+        #expect(enPrompt.contains("ServiceName1"))
+        #expect(!enPrompt.contains("ServiceName80"))
+    }
+
+    @Test func largeLexiconCorrectsAccuratelyWithoutCaptureGroupScan() {
+        var entries: [(String, [String])] = (0..<200).map { ("Term\($0)", ["misheard\($0)"]) }
+        entries.append(("VS Code", ["vs code"]))
+        entries.append(("Coder", ["code"]))
+        entries.append(("飞书", ["非舒"]))
+        let lex = lexicon(entries)
+        #expect(lex.correct("open vs code with misheard0, MISHEARD199 and 非舒") == "open VS Code with Term0, Term199 and 飞书")
     }
 
     @Test func editingRespellsAndMergesIntoAnExistingSpelling() throws {
@@ -132,5 +158,27 @@ struct LexiconTests {
         #expect(Lexicon.corrections(inserted: "a b c", edited: "totally Different Text Now Here Ok More").isEmpty)
         #expect(Lexicon.corrections(inserted: "用 Verso 部署", edited: "用 Vercel 部署")
                 == [Correction(heard: "Verso", meant: "Vercel")])
+    }
+
+    @Test func cjkCorrectionsDetectSingleSpanProperNounsWithoutFalsePositives() {
+        #expect(Lexicon.corrections(inserted: "把文档发到非舒群里", edited: "把文档发到飞书群里")
+                == [Correction(heard: "非舒", meant: "飞书")])
+        #expect(Lexicon.corrections(inserted: "我们在用同义千文模型", edited: "我们在用通义千问模型")
+                == [Correction(heard: "同义千文", meant: "通义千问")])
+        #expect(Lexicon.corrections(inserted: "明天找章卫开会", edited: "明天找张伟开会")
+                == [Correction(heard: "章卫", meant: "张伟")])
+        #expect(Lexicon.corrections(inserted: "在 Mac 上用非舒开会", edited: "在 Mac 上用飞书开会")
+                == [Correction(heard: "非舒", meant: "飞书")])
+        #expect(Lexicon.corrections(inserted: "用客劳得写代码", edited: "用克洛德写代码")
+                == [Correction(heard: "客劳得", meant: "克洛德")])
+
+        // General rewrites, short 1-char edits, multi-span edits, stopwords, and bare edits without context stay empty.
+        #expect(Lexicon.corrections(inserted: "我觉得这个方案可以", edited: "我觉得这个方案不行").isEmpty)
+        #expect(Lexicon.corrections(inserted: "明天一起吃火锅吧", edited: "明天一起吃烧烤吧").isEmpty)
+        #expect(Lexicon.corrections(inserted: "今天天气很好，去散步", edited: "今天心情不错，去跑步").isEmpty)
+        #expect(Lexicon.corrections(inserted: "非舒", edited: "飞书").isEmpty)
+        #expect(Lexicon.corrections(inserted: "把这个发给他", edited: "把这个发给她").isEmpty)
+        #expect(Lexicon.corrections(inserted: "因为天气不好", edited: "以为天气不好").isEmpty)
+        #expect(Lexicon.corrections(inserted: "我用非舒发消息给章卫", edited: "我用飞书发消息给张伟").isEmpty)
     }
 }
