@@ -18,6 +18,11 @@ struct PromptTests {
         #expect(Prompt.budget(for: "hi") == 512)
         #expect(Prompt.budget(for: String(repeating: "字", count: 1000)) == 3256)
         #expect(Prompt.budget(for: String(repeating: "字", count: 10_000)) == 8192)
+        #expect(Prompt.cleanupBudget(for: "hi") == 192)
+        #expect(Prompt.cleanupBudget(for: String(repeating: "字", count: 1000)) == 1564)
+        #expect(Prompt.cleanupBudget(for: String(repeating: "字", count: 10_000)) == 4096)
+        #expect(Polish.prompt("hi", .none).maxOutputTokens == 192)
+        #expect(Translate.prompt("hi", to: .english, .none).maxOutputTokens == 192)
     }
 
     @Test func replyCleanupStripsThinkingTagsFencesAndPlaceholders() {

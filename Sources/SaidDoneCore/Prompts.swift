@@ -13,8 +13,14 @@ public struct Prompt: Equatable, Sendable {
     }
 
     /// Output headroom scales with the input (Chinese is roughly one token per character); the floor covers short
-    /// clips and the ceiling bounds the worst case.
+    /// clips and the ceiling bounds the worst case. Answers use this; cleanup uses `cleanupBudget`.
     static func budget(for input: String) -> Int { min(8192, max(512, input.count * 3 + 256)) }
+
+    /// Cleanup and translation stay about as long as the input. The same number is the reasoning budget when a
+    /// model thinks anyway, so a short utterance cannot spend a thousand tokens before the first word of the answer.
+    static func cleanupBudget(for input: String) -> Int {
+        min(4_096, max(192, input.count + input.count / 2 + 64))
+    }
 }
 
 /// Everything user-specific a prompt may use.
@@ -68,7 +74,7 @@ public enum Polish {
     public static func prompt(_ transcript: String, _ context: PromptContext) -> Prompt {
         Prompt(system: context.prefix + rules,
                user: "<transcription>\n\(transcript)\n</transcription>\n\nOutput only the cleaned transcript.",
-               maxOutputTokens: Prompt.budget(for: transcript))
+               maxOutputTokens: Prompt.cleanupBudget(for: transcript))
     }
 
     public static func parse(_ reply: String, source: String) -> Parsed {
@@ -272,7 +278,7 @@ public enum Translate {
         """
         return Prompt(system: system,
                       user: "<transcription>\n\(transcript)\n</transcription>\n\nOutput only the final \(name) translation.",
-                      maxOutputTokens: Prompt.budget(for: transcript))
+                      maxOutputTokens: Prompt.cleanupBudget(for: transcript))
     }
 
     public static func parse(_ reply: String, source: String) -> Parsed {

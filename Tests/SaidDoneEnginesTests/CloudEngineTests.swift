@@ -21,6 +21,7 @@ struct OpenAICompatibleTests {
         #expect(sent.json["model"] as? String == "m1")
         #expect(sent.json["max_tokens"] as? Int == 512)
         #expect(sent.json["temperature"] as? Int == 0)
+        #expect(sent.request.timeoutInterval == 18)
         #expect((sent.json["thinking"] as? [String: String]) == ["type": "disabled"])
         let messages = try #require(sent.json["messages"] as? [[String: String]])
         #expect(messages == [["role": "system", "content": "rules"], ["role": "user", "content": prompt.user]])
@@ -35,17 +36,41 @@ struct OpenAICompatibleTests {
         #expect(body["max_tokens"] == nil && body["thinking"] == nil)
     }
 
-    @Test func aRejectedTunedRequestFallsBackToPlainAndStaysPlain() async throws {
+    @Test func aRejectedThinkingSwitchStaysOff() async {
         let server = StubServer { received in
-            received.json["thinking"] == nil ? .json(ok) : .json(["error": ["message": "unknown field thinking"]], status: 400)
+            received.json["thinking"] == nil
+                ? .json(ok)
+                : .json(["error": ["message": "unknown field thinking"]], status: 400)
         }
         let model = chat(server, .thinkingOff)
+        #expect(await failure { _ = try await model.reply(to: prompt) } == .rejected("unknown field thinking"))
+        #expect(await failure { _ = try await model.reply(to: prompt) } == .rejected("unknown field thinking"))
+        let bodies = server.received.map(\.json)
+        #expect(bodies.count == 2, "a rejection is not retried without the thinking switch")
+        #expect((bodies[0]["thinking"] as? [String: String]) == ["type": "disabled"])
+        #expect((bodies[1]["thinking"] as? [String: String]) == ["type": "disabled"])
+    }
+
+    @Test func aRejectedReasoningSwitchStaysOff() async {
+        let server = StubServer { _ in .json(["error": ["message": "unsupported"]], status: 400) }
+        let model = chat(server, .openAI)
+        #expect(await failure { _ = try await model.reply(to: prompt) } == .rejected("unsupported"))
+        let body = server.received.map(\.json)
+        #expect(body.count == 1)
+        #expect(body[0]["reasoning_effort"] as? String == "none")
+    }
+
+    @Test func aRejectedStandardRequestFallsBackToPlainAndStaysPlain() async throws {
+        let server = StubServer { received in
+            received.json["max_tokens"] == nil ? .json(ok) : .json(["error": ["message": "unsupported"]], status: 400)
+        }
+        let model = chat(server, .standard)
         #expect(try await model.reply(to: prompt) == "Hi.")
         #expect(try await model.reply(to: prompt) == "Hi.")
         let bodies = server.received.map(\.json)
         #expect(bodies.count == 3)
         #expect(bodies[1]["max_tokens"] == nil && bodies[1]["temperature"] == nil, "plain carries model and messages only")
-        #expect(bodies[2]["thinking"] == nil)
+        #expect(bodies[2]["max_tokens"] == nil && bodies[2]["thinking"] == nil)
     }
 
     @Test func statusCodesMapToEngineErrors() async {

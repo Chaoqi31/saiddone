@@ -30,7 +30,10 @@ struct OpenAICompatible: Sendable {
                 body["reasoning_effort"] = "none"
             }
         }
-        var request = request("chat/completions", method: "POST", timeout: 60)
+        // A short cleanup returns in a couple of seconds. 18s still covers a slow reply, and it is short enough
+        // that a hung connection is retried before the pipeline deadline. Longer answers keep a full minute.
+        let timeout: TimeInterval = prompt.maxOutputTokens <= 1_200 ? 18 : 60
+        var request = request("chat/completions", method: "POST", timeout: timeout)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         let (data, _) = try await HTTP.send(request, on: session)
@@ -91,8 +94,9 @@ struct EncodedAudio: Sendable {
     let mimeType: String
 }
 
-/// Chat over an OpenAI-compatible endpoint in the vendor's dialect. Servers differ in the parameters they accept, so
-/// when one rejects the tuned request the model retries with a plain one and stays plain if that works.
+/// Chat over an OpenAI-compatible endpoint in the vendor's dialect. A request that turns reasoning off
+/// stays that way: dropping the switch is how GLM and GPT-5 start thinking. Only a dialect with no
+/// reasoning switch retries as a plain request when the server rejects the extra fields.
 actor CloudChatModel: ChatModel {
     private let transport: OpenAICompatible
     private let model: String
@@ -108,7 +112,7 @@ actor CloudChatModel: ChatModel {
         do {
             return try await transport.chat(model: model, prompt, dialect: dialect)
         } catch {
-            guard case .rejected = error, dialect != nil else { throw error }
+            guard case .rejected = error, case .standard = dialect else { throw error }
             let reply = try await transport.chat(model: model, prompt, dialect: nil)
             dialect = nil
             return reply
