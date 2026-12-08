@@ -74,6 +74,8 @@ struct EnginesTests {
     @Test func localSetupsIgnoreKeysAndProxies() {
         let proxy = Proxy(host: "127.0.0.1", port: 7890)
         #expect(SpeechSetup(.whisper(.largeV3), key: "x", proxy: proxy) == SpeechSetup(.whisper(.largeV3), key: "", proxy: nil))
+        #expect(SpeechSetup(.qwenASR(.qwen3_1_7B_8bit), key: "x", proxy: proxy)
+                == SpeechSetup(.qwenASR(.qwen3_1_7B_8bit), key: "", proxy: nil))
         #expect(AISetup(.qwen(.qwen3_4B), key: "x", proxy: proxy) == AISetup(.qwen(.qwen3_4B), key: "", proxy: nil))
         #expect(AISetup(deepseek, key: "x", proxy: proxy) != AISetup(deepseek, key: "", proxy: nil))
     }
@@ -89,6 +91,7 @@ struct EnginesTests {
     @Test func missingLocalModelsFailPreparation() async throws {
         let engines = Engines(files: ModelFiles(root: try temporaryDirectory()))
         #expect(await failure { try await engines.prepare(setup(.whisper(.largeV3Turbo), deepseek)) } == .modelMissing)
+        #expect(await failure { try await engines.prepare(setup(.qwenASR(.qwen3_1_7B_8bit), deepseek)) } == .modelMissing)
         // A SwiftPM test build has no MLX shaders, so it must refuse before touching MLX, which would abort.
         #expect(await failure { try await engines.test(AISetup(.qwen(.qwen3_4B), key: "", proxy: nil)) }
                 == (Engines.canRunOnDeviceAI ? .modelMissing : .unsupported))
@@ -124,5 +127,20 @@ struct ModelFilesTests {
         #expect(files.folder(.whisper(.largeV3Turbo)).path
                 == "/m/models/argmaxinc/whisperkit-coreml/openai_whisper-large-v3-v20240930_turbo")
         #expect(files.folder(.qwen(.qwen3_4B)).path == "/m/models/mlx-community/Qwen3-4B-Instruct-2507-4bit")
+        #expect(files.folder(.qwenASR(.qwen3_1_7B_8bit)).path == "/m/models/mlx-community/Qwen3-ASR-1.7B-8bit")
+    }
+
+    @Test func anExistingHubSnapshotIsLinkedInsteadOfDownloaded() throws {
+        let root = try temporaryDirectory()
+        let snapshot = root.appending(path: "hub/models--mlx-community--Qwen3-ASR-1.7B-8bit/snapshots/abc")
+        try FileManager.default.createDirectory(at: snapshot, withIntermediateDirectories: true)
+        try Data("weights".utf8).write(to: snapshot.appending(path: "model.safetensors"))
+        let files = ModelFiles(root: root.appending(path: "Models"), adoptsExternalModels: true,
+                               externalASR: QwenASRLocator(roots: [root.appending(path: "hub")]))
+        let model = LocalModel.qwenASR(.qwen3_1_7B_8bit)
+        #expect(files.isInstalled(model))
+        #expect(files.folder(model).resolvingSymlinksInPath().standardizedFileURL.path == snapshot.standardizedFileURL.path)
+        try files.remove(model)
+        #expect(!files.isInstalled(model))
     }
 }

@@ -165,31 +165,41 @@ final class Dictation {
         // A microphone that vanishes mid-recording (AirPods in the case, a USB interface unplugged) ends the
         // recording with the speech already captured.
         recorder.onCaptureLost = { [weak self] in self?.raise(.finish) }
-        do {
-            if try recorder.start(settings.prefs.microphone), case let .device(_, name) = settings.prefs.microphone {
-                show(.microphoneMissing(name))
-            }
-        } catch {
-            raise(.captureFailed(id))
-            return show(.microphoneFailed(error))
-        }
-        recordingStarted = .now
         if mode == .ask { captureSelection(for: id) }
-        if settings.prefs.sounds { Sounds.start.play() }
         // A hands-free recording the user forgot about ends by itself.
         Task {
             try? await Task.sleep(for: Self.longestRecording)
             if machine.recording?.id == id { raise(.finish) }
         }
-        if settings.prefs.muteWhileRecording {
-            // After the start chime, which plays through the output being muted.
-            Task {
-                try? await Task.sleep(for: .milliseconds(350))
-                if machine.recording?.id == id, mute == nil { mute = MuteToken.muteOutput() }
-            }
-        }
         let setup = EngineSetup(settings.prefs, key: vault.key)
         Task { await engines.prewarm(setup) }
+        let choice = settings.prefs.microphone
+        // The microphone opens off the main actor. Waiting here used to freeze launch: AirPods make
+        // AVAudioEngine.inputNode block until the main run loop answers, and this call was that run loop.
+        Task {
+            do {
+                let substituted = try await recorder.start(choice)
+                guard machine.recording?.id == id else { return }
+                if substituted, case let .device(_, name) = choice { show(.microphoneMissing(name)) }
+            } catch let error as CaptureError {
+                guard machine.recording?.id == id else { return }
+                raise(.captureFailed(id))
+                return show(.microphoneFailed(error))
+            } catch {
+                guard machine.recording?.id == id else { return }
+                raise(.captureFailed(id))
+                return show(.microphoneFailed(.engineFailed))
+            }
+            recordingStarted = .now
+            if settings.prefs.sounds { Sounds.start.play() }
+            if settings.prefs.muteWhileRecording {
+                // After the start chime, which plays through the output being muted.
+                Task {
+                    try? await Task.sleep(for: .milliseconds(350))
+                    if machine.recording?.id == id, mute == nil { mute = MuteToken.muteOutput() }
+                }
+            }
+        }
     }
 
     private func end(_ id: RecordingID, _ mode: Mode, _ job: JobID) {
@@ -200,6 +210,7 @@ final class Dictation {
         let pendingSelection = selection?.recording == id ? selection?.task : nil
         selection = nil
         guard !audio.isEffectivelySilent else {
+            log.error("recorder: no speech captured, \(audio.duration, privacy: .public)s peak \(audio.peakRMS, privacy: .public)")
             raise(.jobDropped(job))
             return show(.nothingHeard)
         }

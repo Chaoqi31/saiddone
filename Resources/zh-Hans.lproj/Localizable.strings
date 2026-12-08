@@ -203,7 +203,7 @@
 "Automatic" = "自动";
 "%@ (not connected)" = "%@（未连接）";
 "Input level" = "输入电平";
-"Automatic uses the system’s input, except a Bluetooth headset: its microphone sounds worse, and using it drops the headset’s audio to call quality. The Mac’s own microphone is used instead." = "“自动”会使用系统的输入设备，但蓝牙耳机除外：耳机麦克风音质较差，而且使用它会让耳机声音降为通话音质，因此会改用 Mac 自带的麦克风。";
+"Automatic follows the Mac’s current input, including a Bluetooth headset." = "“自动”跟随系统当前的输入设备，蓝牙耳机也一样。";
 
 /* Speech & AI */
 "Languages" = "语言";
@@ -214,6 +214,7 @@
 "Cloud service" = "云端服务";
 "Volcengine (Doubao)" = "火山引擎（豆包）";
 "Smaller and a little less accurate." = "体积更小，准确度略低。";
+"Better on Chinese and mixed speech. About 3 GB of memory." = "中文和中英混说更好，大约占用 3 GB 内存。";
 "App ID" = "App ID";
 "Only for consoles that issue an App ID and a token" = "仅用于提供 App ID 和 Token 的控制台";
 "Speech recognition" = "语音识别";

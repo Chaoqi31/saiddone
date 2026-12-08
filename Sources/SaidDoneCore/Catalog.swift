@@ -25,6 +25,23 @@ public enum WhisperModel: String, Codable, CaseIterable, Sendable {
     }
 }
 
+/// On-device speech models run through mlx-audio (MLX builds of Qwen3-ASR).
+public enum QwenASRModel: String, Codable, CaseIterable, Sendable {
+    case qwen3_1_7B_8bit = "mlx-community/Qwen3-ASR-1.7B-8bit"
+
+    public var name: String {
+        switch self {
+        case .qwen3_1_7B_8bit: "Qwen3-ASR 1.7B 8-bit"
+        }
+    }
+
+    public var approximateBytes: Int64 {
+        switch self {
+        case .qwen3_1_7B_8bit: 2_300_000_000
+        }
+    }
+}
+
 /// On-device AI models (MLX builds from mlx-community).
 public enum QwenModel: String, Codable, CaseIterable, Sendable {
     case qwen3_4B = "mlx-community/Qwen3-4B-Instruct-2507-4bit"
@@ -52,13 +69,17 @@ public enum QwenModel: String, Codable, CaseIterable, Sendable {
 
 public enum LocalModel: Hashable, Sendable {
     case whisper(WhisperModel)
+    case qwenASR(QwenASRModel)
     case qwen(QwenModel)
 
-    public static let all: [LocalModel] = WhisperModel.allCases.map(LocalModel.whisper) + QwenModel.allCases.map(LocalModel.qwen)
+    public static let all: [LocalModel] = WhisperModel.allCases.map(LocalModel.whisper)
+        + QwenASRModel.allCases.map(LocalModel.qwenASR)
+        + QwenModel.allCases.map(LocalModel.qwen)
 
     public var name: String {
         switch self {
         case let .whisper(model): model.name
+        case let .qwenASR(model): model.name
         case let .qwen(model): model.name
         }
     }
@@ -66,6 +87,7 @@ public enum LocalModel: Hashable, Sendable {
     public var approximateBytes: Int64 {
         switch self {
         case let .whisper(model): model.approximateBytes
+        case let .qwenASR(model): model.approximateBytes
         case let .qwen(model): model.approximateBytes
         }
     }

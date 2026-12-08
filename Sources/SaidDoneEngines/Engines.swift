@@ -143,6 +143,8 @@ public actor Engines {
         let engine: any Transcriber = switch setup.engine {
         case let .whisper(model):
             WhisperKitTranscriber(model: model, files: files)
+        case let .qwenASR(model):
+            Qwen3ASRTranscriber(model: model, files: files)
         case let .cloud(endpoint):
             CloudTranscriber(transport: transport(endpoint, key: setup.key, proxy: setup.proxy), model: endpoint.model)
         case let .volcengine(appID):

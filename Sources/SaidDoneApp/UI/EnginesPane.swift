@@ -43,11 +43,16 @@ struct SpeechSection: View {
                 Text(tr("Volcengine (Doubao)")).tag(Kind.volcengine)
             }
             switch prefs.speech {
-            case let .whisper(chosen):
+            case .whisper, .qwenASR:
                 ForEach(WhisperModel.allCases, id: \.self) { model in
-                    ModelRow(model: .whisper(model), selected: model == chosen, recommended: model == .recommended,
+                    ModelRow(model: .whisper(model), selected: selectedWhisper == model, recommended: model == .recommended,
                              note: model == .largeV3TurboCompact ? tr("Smaller and a little less accurate.") : nil,
                              root: root) { root.settings.prefs.speech = .whisper(model) }
+                }
+                ForEach(QwenASRModel.allCases, id: \.self) { model in
+                    ModelRow(model: .qwenASR(model), selected: selectedQwenASR == model, recommended: false,
+                             note: tr("Better on Chinese and mixed speech. About 3 GB of memory."),
+                             root: root) { root.settings.prefs.speech = .qwenASR(model) }
                 }
             case .cloud:
                 CloudFields(presets: CloudPreset.speech, endpoint: endpoint, root: root)
@@ -73,18 +78,31 @@ struct SpeechSection: View {
     private var kind: Binding<Kind> {
         Binding {
             switch root.settings.prefs.speech {
-            case .whisper: .local
+            case .whisper, .qwenASR: .local
             case .cloud: .cloud
             case .volcengine: .volcengine
             }
         } set: { kind in
             guard kind != self.kind.wrappedValue else { return }
             root.settings.prefs.speech = switch kind {
-            case .local: .whisper(WhisperModel.allCases.first { root.library.installed.contains(.whisper($0)) } ?? .recommended)
+            case .local:
+                if let asr = QwenASRModel.allCases.first(where: { root.library.installed.contains(.qwenASR($0)) }) {
+                    .qwenASR(asr)
+                } else {
+                    .whisper(WhisperModel.allCases.first { root.library.installed.contains(.whisper($0)) } ?? .recommended)
+                }
             case .cloud: .cloud(CloudPreset.speech[0].defaultEndpoint)
             case .volcengine: .volcengine(appID: "")
             }
         }
+    }
+
+    private var selectedWhisper: WhisperModel? {
+        if case let .whisper(model) = root.settings.prefs.speech { model } else { nil }
+    }
+
+    private var selectedQwenASR: QwenASRModel? {
+        if case let .qwenASR(model) = root.settings.prefs.speech { model } else { nil }
     }
 
     private var endpoint: Binding<CloudEndpoint> {

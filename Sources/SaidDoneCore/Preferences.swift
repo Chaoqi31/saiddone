@@ -70,6 +70,7 @@ public enum SpokenLanguage: Codable, Hashable, Sendable {
 
 public enum SpeechEngine: Codable, Hashable, Sendable {
     case whisper(WhisperModel)
+    case qwenASR(QwenASRModel)
     case cloud(CloudEndpoint)
     /// Volcengine (Doubao) file recognition, its own protocol. Consoles created before 2025 issue an App ID plus an
     /// access token; newer ones issue a single API key, so `appID` is empty.
@@ -78,14 +79,18 @@ public enum SpeechEngine: Codable, Hashable, Sendable {
     /// Whose credential it needs. nil = on device.
     public var vendor: VendorID? {
         switch self {
-        case .whisper: nil
+        case .whisper, .qwenASR: nil
         case let .cloud(endpoint): endpoint.vendor
         case .volcengine: .volcengine
         }
     }
 
     public var localModel: LocalModel? {
-        if case let .whisper(model) = self { .whisper(model) } else { nil }
+        switch self {
+        case let .whisper(model): .whisper(model)
+        case let .qwenASR(model): .qwenASR(model)
+        case .cloud, .volcengine: nil
+        }
     }
 }
 
@@ -188,8 +193,8 @@ public struct InputDevice: Identifiable, Hashable, Sendable {
 }
 
 public enum MicrophoneChoice: Codable, Hashable, Sendable {
-    /// The system default, except that a Bluetooth default is skipped for the built-in mic: opening a headset
-    /// mic drops its playback to low-quality call audio, and headset mics transcribe worse.
+    /// The system default input, including a Bluetooth headset. That is the microphone the person is
+    /// actually talking into; skipping it records the Mac’s own mic and hears nothing.
     case automatic
     /// The name is kept to say "Blue Yeti isn't connected".
     case device(uid: String, name: String)
@@ -207,11 +212,10 @@ public enum MicrophoneChoice: Codable, Hashable, Sendable {
             if devices.contains(where: { $0.id == uid }) { return Resolution(uid: uid, substituted: false) }
             return Resolution(uid: Self.automatic.resolve(devices, systemDefault: systemDefault).uid, substituted: true)
         case .automatic:
-            guard let systemDefault,
-                  devices.first(where: { $0.id == systemDefault })?.transport == .bluetooth,
-                  let builtIn = devices.first(where: { $0.transport == .builtIn })
-            else { return Resolution(uid: nil, substituted: false) }
-            return Resolution(uid: builtIn.id, substituted: false)
+            guard let systemDefault, devices.contains(where: { $0.id == systemDefault }) else {
+                return Resolution(uid: nil, substituted: false)
+            }
+            return Resolution(uid: systemDefault, substituted: false)
         }
     }
 }

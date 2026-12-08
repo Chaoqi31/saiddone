@@ -11,6 +11,8 @@ struct PreferencesTests {
         prefs.proxy = Proxy(host: "127.0.0.1", port: 7890)
         prefs.personalization.toneByApp["com.tinyspeck.slackmacgap"] = "casual"
         #expect(Preferences.decode(try JSONEncoder().encode(prefs)) == prefs)
+        prefs.speech = .qwenASR(.qwen3_1_7B_8bit)
+        #expect(Preferences.decode(try JSONEncoder().encode(prefs)).speech == .qwenASR(.qwen3_1_7B_8bit))
     }
 
     @Test func aBadOrUnknownKeyResetsOnlyItself() {
@@ -100,17 +102,18 @@ struct MicrophoneChoiceTests {
     private let airPods = InputDevice(id: "airpods", name: "AirPods Pro", transport: .bluetooth)
     private let yeti = InputDevice(id: "yeti", name: "Blue Yeti", transport: .usb)
 
-    @Test func automaticSkipsABluetoothDefault() {
+    @Test func automaticFollowsTheSystemDefault() {
         let devices = [builtIn, airPods, yeti]
-        #expect(MicrophoneChoice.automatic.resolve(devices, systemDefault: "airpods").uid == "builtin")
-        #expect(MicrophoneChoice.automatic.resolve(devices, systemDefault: "yeti").uid == nil)
-        #expect(MicrophoneChoice.automatic.resolve([airPods], systemDefault: "airpods").uid == nil)
+        #expect(MicrophoneChoice.automatic.resolve(devices, systemDefault: "airpods").uid == "airpods")
+        #expect(MicrophoneChoice.automatic.resolve(devices, systemDefault: "yeti").uid == "yeti")
+        #expect(MicrophoneChoice.automatic.resolve([airPods], systemDefault: "airpods").uid == "airpods")
+        #expect(MicrophoneChoice.automatic.resolve([], systemDefault: nil).uid == nil)
     }
 
     @Test func aMissingChosenDeviceFallsBackVisibly() {
         let choice = MicrophoneChoice.device(uid: "yeti", name: "Blue Yeti")
         #expect(choice.resolve([builtIn, yeti], systemDefault: "builtin") == .init(uid: "yeti", substituted: false))
-        #expect(choice.resolve([builtIn, airPods], systemDefault: "airpods") == .init(uid: "builtin", substituted: true))
+        #expect(choice.resolve([builtIn, airPods], systemDefault: "airpods") == .init(uid: "airpods", substituted: true))
     }
 }
 

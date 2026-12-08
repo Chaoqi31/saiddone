@@ -9,7 +9,7 @@ struct SaidDoneCLI: AsyncParsableCommand {
         commandName: "saiddone-cli",
         abstract: "Run SaidDone's real engines and pipeline without the app.",
         discussion: """
-        Speech engines: whisper[:turbo|compact|large], volcengine[:<app id>], <vendor>:<model>, <base URL>#<model>.
+        Speech engines: whisper[:turbo|compact|large], qwen3-asr[:1.7b], volcengine[:<app id>], <vendor>:<model>, <base URL>#<model>.
         AI engines: qwen[:4b|1.7b|8b], <vendor>:<model>, <base URL>#<model>.
         Keys come from SAIDDONE_KEY_<VENDOR> (for example SAIDDONE_KEY_DEEPSEEK), or SAIDDONE_KEY.
         """,
@@ -84,13 +84,15 @@ struct Run: AsyncParsableCommand {
 struct Download: AsyncParsableCommand {
     static let configuration = CommandConfiguration(abstract: "Download an on-device model into the app's model folder.")
 
-    @Argument(help: "whisper[:turbo|compact|large] or qwen[:4b|1.7b|8b]") var model: String
+    @Argument(help: "whisper[:turbo|compact|large], qwen3-asr, or qwen[:4b|1.7b|8b]") var model: String
     @Flag(help: "Download through hf-mirror.com.") var mirror = false
 
     func run() async throws {
         let local: LocalModel
         if model.hasPrefix("whisper"), case let .whisper(whisper) = try parseSpeech(model) {
             local = .whisper(whisper)
+        } else if model.hasPrefix("qwen3-asr"), case let .qwenASR(asr) = try parseSpeech(model) {
+            local = .qwenASR(asr)
         } else if case let .qwen(qwen) = try parseAI(model) {
             local = .qwen(qwen)
         } else {
@@ -130,6 +132,11 @@ private func parseSpeech(_ spec: String) throws -> SpeechEngine {    let (name, 
         case "compact": return .whisper(.largeV3TurboCompact)
         case "large": return .whisper(.largeV3)
         case let other: throw ValidationError("Unknown Whisper model \(other)")
+        }
+    case "qwen3-asr":
+        switch argument ?? "1.7b" {
+        case "1.7b", "1.7b-8bit", "8bit": return .qwenASR(.qwen3_1_7B_8bit)
+        case let other: throw ValidationError("Unknown Qwen3-ASR model \(other)")
         }
     case "volcengine":
         return .volcengine(appID: argument ?? "")

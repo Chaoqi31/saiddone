@@ -168,7 +168,7 @@ struct MicrophonePane: View {
                     LevelMeter(levels: root.recorder.levels)
                 }
             } footer: {
-                Text(tr("Automatic uses the system’s input, except a Bluetooth headset: its microphone sounds worse, and using it drops the headset’s audio to call quality. The Mac’s own microphone is used instead."))
+                Text(tr("Automatic follows the Mac’s current input, including a Bluetooth headset."))
             }
         }
         .formStyle(.grouped)
