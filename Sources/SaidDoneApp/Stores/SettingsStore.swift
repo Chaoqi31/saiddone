@@ -8,6 +8,7 @@ final class SettingsStore {
     var prefs: Preferences {
         didSet {
             guard prefs != oldValue else { return }
+            dirty = true
             if Self.shouldDebounce(from: oldValue, to: prefs) {
                 scheduleSave()
             } else {
@@ -19,6 +20,7 @@ final class SettingsStore {
     @ObservationIgnored private let writer: PendingDiskWriter?
     @ObservationIgnored private let debounce: Duration
     @ObservationIgnored private var saveTask: Task<Void, Never>?
+    @ObservationIgnored private var dirty = false
 
     /// `url` nil keeps everything in memory (tests, previews).
     init(
@@ -39,10 +41,11 @@ final class SettingsStore {
     func flush() {
         saveTask?.cancel()
         saveTask = nil
-        guard let writer else { return }
+        guard dirty, let writer else { return }
         if let data = Self.encode(prefs) {
             writer.stage(data)
             writer.flush()
+            dirty = false
         }
     }
 
@@ -55,6 +58,7 @@ final class SettingsStore {
             try? await Task.sleep(for: delay)
             guard let self, !Task.isCancelled else { return }
             self.writer?.flush()
+            self.dirty = false
             self.saveTask = nil
         }
     }

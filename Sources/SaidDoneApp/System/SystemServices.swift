@@ -57,7 +57,7 @@ struct MuteToken {
 enum BrowserSite {
     nonisolated static let maxParentWalk = 12
 
-    private static let readers: Set<String> = [
+    nonisolated private static let readers: Set<String> = [
         "com.apple.Safari", "com.google.Chrome", "com.microsoft.edgemac", "com.brave.Browser",
         "company.thebrowser.Browser", "com.operasoftware.Opera", "com.vivaldi.Vivaldi", "org.chromium.Chromium",
     ]
@@ -94,15 +94,35 @@ enum BrowserSite {
 
     /// The page URL, or nil when the frontmost app is not a supported browser (or Accessibility is off).
     static func url(frontmost bundleID: String?) -> String? {
-        guard let bundleID, readers.contains(bundleID), AXIsProcessTrusted(),
-              let focused = Inserter.focusedElement() else { return nil }
-        return findURL(
-            startingAt: focused,
-            maxDepth: maxParentWalk,
+        url(
+            frontmost: bundleID,
+            isTrusted: { AXIsProcessTrusted() },
+            focusedElement: { Inserter.focusedElementEnablingManualAXIfNeeded() },
             urlValue: { Inserter.rawAttribute($0, kAXURLAttribute as String) },
             documentValue: { Inserter.rawAttribute($0, "AXDocument") },
             parent: { Inserter.elementAttribute($0, kAXParentAttribute as String) },
             window: { Inserter.elementAttribute($0, kAXWindowAttribute as String) }
+        )
+    }
+
+    nonisolated static func url<Node>(
+        frontmost bundleID: String?,
+        isTrusted: () -> Bool,
+        focusedElement: () -> Node?,
+        urlValue: (Node) -> Any?,
+        documentValue: (Node) -> Any?,
+        parent: (Node) -> Node?,
+        window: (Node) -> Node?
+    ) -> String? {
+        guard let bundleID, readers.contains(bundleID), isTrusted(),
+              let focused = focusedElement() else { return nil }
+        return findURL(
+            startingAt: focused,
+            maxDepth: maxParentWalk,
+            urlValue: urlValue,
+            documentValue: documentValue,
+            parent: parent,
+            window: window
         )
     }
 }
