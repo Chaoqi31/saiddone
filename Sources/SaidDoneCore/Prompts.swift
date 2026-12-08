@@ -40,23 +40,30 @@ public struct PromptContext: Equatable, Sendable {
 
     public static let none = PromptContext()
 
-    var prefix: String {
-        var prefix = ""
+    var block: String {
+        var lines: [String] = []
         if let language = spokenLanguage?.rawValue {
             if language.hasPrefix("zh") {
-                prefix += "【主要语言】中文，说话者常在中句里夹英文术语/缩写。\n"
+                lines.append("【主要语言】中文，说话者常在中句里夹英文术语/缩写。")
             } else if language.hasPrefix("en") {
-                prefix += "【Primary language】English; the speaker may mix in Chinese terms.\n"
+                lines.append("【Primary language】English; the speaker may mix in Chinese terms.")
             }
         }
         if !profile.isEmpty {
-            prefix += "【用户背景】\(profile)。请据此理解其专业术语、英文缩写和中英混说，保证术语准确、不要乱改或瞎翻译。\n"
+            lines.append("【用户背景】\(profile)。请据此理解其专业术语、英文缩写和中英混说，保证术语准确、不要乱改或瞎翻译。")
         }
         if !terms.isEmpty {
-            prefix += "【术语表】用户常用的专有名词和术语：\(terms.joined(separator: "、"))。转写中出现音近、形近的写法时，优先改成这些写法。\n"
+            lines.append("【术语表】用户常用的专有名词和术语：\(terms.joined(separator: "、"))。转写中出现音近、形近的写法时，优先改成这些写法。")
         }
-        if let tone, !tone.isEmpty { prefix += "【语气】\(tone)\n" }
-        return prefix
+        if let tone, !tone.isEmpty { lines.append("【语气】\(tone)") }
+        return lines.joined(separator: "\n")
+    }
+
+    /// Appends per-user/per-app context AFTER the static system rules so cloud and local prompt-prefix caches
+    /// remain hot across app switches, tab changes, and dictionary updates.
+    func append(to staticRules: String) -> String {
+        let dynamic = block
+        return dynamic.isEmpty ? staticRules : staticRules + "\n\n" + dynamic
     }
 }
 
@@ -72,7 +79,7 @@ public enum Parsed: Equatable, Sendable {
 /// Voice Input: clean up a transcript without changing what was said.
 public enum Polish {
     public static func prompt(_ transcript: String, _ context: PromptContext) -> Prompt {
-        Prompt(system: context.prefix + rules,
+        Prompt(system: context.append(to: rules),
                user: "<transcription>\n\(transcript)\n</transcription>\n\nOutput only the cleaned transcript.",
                maxOutputTokens: Prompt.cleanupBudget(for: transcript))
     }
@@ -163,9 +170,6 @@ public enum Polish {
     输入：Let's meet on Friday afternoon. Actually wait, no, let's do Monday morning instead.
     输出：Let's meet on Monday morning.
 
-    输入：I'm thinking maybe we can try something that's like more affordable but still nice
-    输出：I'm thinking we can try something more affordable but still nice.
-
     输入：嗯 那个 就是 呃
     输出：
 
@@ -195,9 +199,6 @@ public enum Polish {
 
     输入：呃 我测试一下我们现在这个润射功能怎么样啊 待会我下午先要去健身 然后去买菜
     输出：我测试一下我们现在这个润色功能怎么样啊？待会我下午先要去健身，然后去买菜。
-
-    输入：这个听写和改写为什么是两个不懂的快捷键呢
-    输出：这个听写和改写为什么是两个不同的快捷键呢？
 
     输入：帮我把这个功能上线 然后跟运营说一下 我们就可
     输出：帮我把这个功能上线，然后跟运营说一下。
@@ -233,14 +234,6 @@ public enum Polish {
     2. 我下午检查第 4 页数字。
     3. 中午前给你最终版。
 
-    输入：给小王发个消息 跟他说 周三的会改到上午十点 然后把数据报表提前发我 最后提醒他带上门禁卡
-    输出：
-    小王：
-
-    1. 周三的会改到上午十点。
-    2. 把数据报表提前发我。
-    3. 记得带上门禁卡。
-
     输入：帮我记一下明天要带的东西 护照 充电器 转换插头 那份合同打印两份 还有充电宝
     输出：
     帮我记一下明天要带的东西：
@@ -250,14 +243,6 @@ public enum Polish {
     3. 转换插头
     4. 那份合同，打印两份
     5. 充电宝
-
-    输入：我今天要做的事情 首先修复 SaidDone 的插入权限问题 然后测试云端 ASR 和 LLM 的稳定性 再看润色功能会不会把中英混说的技术词改错 最后如果都没问题 就把当前版本先用起来
-    输出：
-    我今天要做的事情：
-    1. 修复 SaidDone 的插入权限问题。
-    2. 测试云端 ASR 和 LLM 的稳定性。
-    3. 看润色功能会不会把中英混说的技术词改错。
-    4. 如果都没问题，就把当前版本先用起来。
     """
 }
 
@@ -265,7 +250,7 @@ public enum Polish {
 public enum Translate {
     public static func prompt(_ transcript: String, to target: Language, _ context: PromptContext) -> Prompt {
         let name = target.englishName
-        let system = context.prefix + """
+        let rules = """
         你是 literal dictation translation layer：先清理语音转录，再把完整意思翻译成 \(name)。
 
         ## 硬约束
@@ -276,7 +261,7 @@ public enum Translate {
         - 把清理后的全部意思翻译成 \(name)，不要遗漏任何有效信息。
         - 只输出最终译文；不要输出源文、解释、前言、标签或 markdown 代码块。
         """
-        return Prompt(system: system,
+        return Prompt(system: context.append(to: rules),
                       user: "<transcription>\n\(transcript)\n</transcription>\n\nOutput only the final \(name) translation.",
                       maxOutputTokens: Prompt.cleanupBudget(for: transcript))
     }
@@ -292,7 +277,7 @@ public enum Translate {
 public enum Ask {
     public static func prompt(request: String, selection: String, _ context: PromptContext,
                               results: [SearchHit] = []) -> Prompt {
-        var system = context.prefix + """
+        var system = """
         你是 SaidDone 的「随便问」助手，用户用语音向你提出请求（请求已转写，可能含口语和误听）。
         - 回复的第一行只能是 "EDIT:" 或 "ANSWER:"，从第二行开始写正文。
         - 若提供了 <selection>，且请求是修改它（改写、润色、缩短、扩写、翻译、改格式、改语气等）：第一行写 "EDIT:"，正文是修改后的完整文本本身，可以直接替换原文。
@@ -308,6 +293,7 @@ public enum Ask {
             - 正文末尾空一行写 "Sources:"，之后每行一个用到的来源，格式为 [标题](URL)。
             """
         }
+        system = context.append(to: system)
         var user = "<request>\n\(request)\n</request>"
         if !selection.isEmpty { user += "\n\n<selection>\n\(selection)\n</selection>" }
         if !results.isEmpty {
@@ -395,19 +381,63 @@ public struct AskIntent: Equatable, Sendable {
     }
 }
 
-/// Questions whose answer is newer than the model's training. Word heuristics, loose on purpose: a wasted search
-/// costs a second, a missed one answers from stale knowledge. A statement that mentions today still triggers a
-/// search in Ask mode, which is the rarer input there and still gets a reasonable answer.
+/// Questions whose answer is newer than the model's training. Unambiguous live-info topics trigger directly;
+/// generic time words ("今天", "现在", "最近", "目前", "today", "recent") require question/lookup intent and are
+/// suppressed on drafting/writing/editing prompts so requests like "帮我起草一封今天开会的邮件" stay local.
 public enum SearchGate {
-    private static let pattern = [
-        "最新", "最近", "今天", "现在", "目前", "今年", "新闻", "股价", "汇率", "天气", "发布了", "上线了", "直播",
-        "latest", "newest", "current(ly)?", "today('s)?", "this (week|month|year|quarter)",
-        "recent(ly)?", "news", "stock price", "weather", "who won", "what time is it", "score",
-    ].joined(separator: "|")
-    private static let regex = try! NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+    private static let strong = try! NSRegularExpression(
+        pattern: [
+            "最新", "新闻", "股价", "汇率", "天气", "发布了", "上线了", "直播",
+            "\\blatest\\b", "\\bnewest\\b", "\\bnews\\b", "\\bstock price\\b",
+            "\\bweather\\b", "\\bwho won\\b", "\\bwhat time is it\\b", "\\bscore\\b",
+        ].joined(separator: "|"),
+        options: [.caseInsensitive]
+    )
+
+    private static let temporal = try! NSRegularExpression(
+        pattern: [
+            "今天", "现在", "最近", "目前", "今年",
+            "\\bcurrent(?:ly)?\\b", "\\btoday(?:'s)?\\b",
+            "\\bthis (?:week|month|year|quarter)\\b", "\\brecent(?:ly)?\\b",
+        ].joined(separator: "|"),
+        options: [.caseInsensitive]
+    )
+
+    private static let questionOrLookup = try! NSRegularExpression(
+        pattern: [
+            "[?？]",
+            "什么", "多少", "哪", "谁", "几", "怎么", "为什么", "为何", "是否", "有没有",
+            "吗", "呢", "查一下", "查一查", "查查", "查询", "搜索", "了解", "告诉我", "推荐", "排行", "排名",
+            "\\b(?:what|what's|who|who's|when|where|why|how|which|is|are|was|were|did|does|do|has|have|check|look up|find out|tell me)\\b",
+        ].joined(separator: "|"),
+        options: [.caseInsensitive]
+    )
+
+    private static let drafting = try! NSRegularExpression(
+        pattern: [
+            "起草", "草拟", "撰写", "润色", "改写", "重写", "扩写", "缩写", "精简", "翻译", "修改",
+            "写一?[封篇段份条个]", "拟一?[封篇份个]", "回复", "改成",
+            "\\b(?:draft|compose|rewrite|rephrase|polish|edit|proofread|translate)\\b",
+            "\\bwrite\\s+(?:me\\s+)?(?:(?:a|an|the|this|my|our)\\s+)?(?:(?:short|quick|brief|polite)\\s+)?(?:email|mail|message|letter|reply|note|memo|report|update|post|draft|outline|bio)\\b",
+        ].joined(separator: "|"),
+        options: [.caseInsensitive]
+    )
+
+    private static let explicitLookup = try! NSRegularExpression(
+        pattern: "查一下|查一查|查查|查询|搜索|搜一下|\\b(?:look up|search for|check online|find out)\\b",
+        options: [.caseInsensitive]
+    )
 
     public static func needsLiveInfo(_ request: String) -> Bool {
-        regex.firstMatch(in: request, range: NSRange(request.startIndex..., in: request)) != nil
+        let range = NSRange(request.startIndex..., in: request)
+        let isDrafting = drafting.firstMatch(in: request, range: range) != nil
+        let wantsLookup = explicitLookup.firstMatch(in: request, range: range) != nil
+        if strong.firstMatch(in: request, range: range) != nil {
+            return !isDrafting || wantsLookup
+        }
+        guard temporal.firstMatch(in: request, range: range) != nil else { return false }
+        if isDrafting && !wantsLookup { return false }
+        return questionOrLookup.firstMatch(in: request, range: range) != nil
     }
 }
 
@@ -436,19 +466,11 @@ enum Reply {
 /// Heuristics over a cleaned-up transcript.
 public enum Transcript {
     /// True when the speaker said nothing worth writing: only filler words ("嗯 那个 呃", "um uh").
-    /// The pipeline skips the model for these.
+    /// Semantic short words ("好", "那", "就", "一下", "like") are deliberately excluded so real short replies
+    /// like "好", "好啊", "那就好啊" still reach the model, and Latin fillers only match on ASCII word boundaries.
     public static func isFillerOnly(_ text: String) -> Bool {
-        var residue = compact(text)
-        guard !residue.isEmpty else { return true }
-        var changed = true
-        while changed {
-            changed = false
-            for filler in fillers where residue.contains(filler) {
-                residue = residue.replacingOccurrences(of: filler, with: "")
-                changed = true
-            }
-        }
-        return residue.isEmpty
+        let range = NSRange(text.startIndex..., in: text)
+        return fillerOnlyRegex.firstMatch(in: text, range: range) != nil
     }
 
     /// True when an empty model reply is a legitimate result: filler only, or the utterance ends by cancelling
@@ -458,12 +480,10 @@ public enum Transcript {
         return isFillerOnly(text) || cancellations.contains { residue.hasSuffix($0) }
     }
 
-    private static let fillers = [
-        "那个什么", "那个啥", "就是说", "还有就是", "youknow", "imean",
-        "那个", "然后", "的话", "一下", "就是",
-        "嗯", "呃", "额", "喔", "唉", "诶", "哎", "哈", "嘛", "呐",
-        "啊", "哦", "好", "就", "那", "um", "uh", "like",
-    ].sorted { $0.count > $1.count }
+    private static let fillerOnlyRegex = try! NSRegularExpression(
+        pattern: "^(?>[\\s\\p{P}\\p{S}]+|那个什么|那个啥|就是说|还有就是|那个|然后|的话|就是|嗯|呃|额|喔|唉|诶|哎|哈|嘛|呐|啊|哦|(?<![A-Za-z0-9])(?:you\\s+know|i\\s+mean|um+|uh+)(?![A-Za-z0-9]))*$",
+        options: [.caseInsensitive]
+    )
 
     private static let cancellations = [
         "cancelthat", "nevermind", "nevermined", "scratchthat", "forgetthat",

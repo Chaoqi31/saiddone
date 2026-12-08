@@ -159,9 +159,38 @@ public struct Personalization: Codable, Equatable, Sendable {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    /// "https://Gist.GitHub.com/x/y?q=1" → "gist.github.com"; nil when there is no host.
+    /// "https://Gist.GitHub.com/x/y?q=1" or "github.com" → "gist.github.com" / "github.com"; nil when invalid.
     public static func host(_ site: String?) -> String? {
-        guard let site, let url = URL(string: site), let raw = url.host(percentEncoded: false)?.lowercased() else { return nil }
+        guard let trimmed = site?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              !trimmed.contains(where: \.isWhitespace)
+        else { return nil }
+
+        let hadScheme = trimmed.contains("://")
+        let candidate: String
+        if hadScheme {
+            candidate = trimmed
+        } else {
+            guard !trimmed.hasPrefix("/") else { return nil }
+            // Reject non-hierarchical schemes ("mailto:a@b.com", "about:blank") while allowing "host:port/path".
+            if let colon = trimmed.firstIndex(of: ":") {
+                let before = trimmed[..<colon]
+                let after = trimmed[trimmed.index(after: colon)...]
+                let port = after.prefix { $0 != "/" && $0 != "?" && $0 != "#" }
+                guard !before.isEmpty, !port.isEmpty, port.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+            }
+            candidate = "https://" + trimmed
+        }
+
+        guard let components = URLComponents(string: candidate),
+              hadScheme || components.user == nil,
+              let raw = components.host?.lowercased(),
+              !raw.isEmpty
+        else { return nil }
+
+        let labels = raw.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.allSatisfy({ !$0.isEmpty }) else { return nil }
+        if !hadScheme, labels.count < 2, raw != "localhost" { return nil }
         return raw
     }
 }

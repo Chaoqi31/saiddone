@@ -3,15 +3,35 @@ import Testing
 @testable import SaidDoneCore
 
 struct PromptTests {
-    @Test func contextPrefixCarriesLanguageProfileTermsAndTone() {
-        let context = PromptContext(spokenLanguage: .chinese, profile: "iOS 工程师", tone: "casual",
-                                    terms: ["Vercel", "SaidDone"])
-        let prompt = Polish.prompt("hello", context)
-        #expect(prompt.system.hasPrefix("【主要语言】中文"))
-        #expect(prompt.system.contains("【用户背景】iOS 工程师"))
-        #expect(prompt.system.contains("Vercel、SaidDone"))
-        #expect(prompt.system.contains("【语气】casual"))
-        #expect(prompt.user.contains("<transcription>\nhello\n</transcription>"))
+    @Test func contextAppendsAfterStaticRulesForPrefixCaching() {
+        let contextA = PromptContext(spokenLanguage: .chinese, profile: "iOS 工程师", tone: "casual",
+                                     terms: ["Vercel", "SaidDone"])
+        let contextB = PromptContext(spokenLanguage: .chinese, profile: "iOS 工程师", tone: "formal",
+                                     terms: ["Vercel", "SaidDone", "WhisperKit"])
+        let polishA = Polish.prompt("hello", contextA)
+        let polishB = Polish.prompt("hello", contextB)
+        #expect(polishA.system.hasPrefix(Polish.rules))
+        #expect(polishB.system.hasPrefix(Polish.rules))
+        #expect(polishA.system.contains("【主要语言】中文"))
+        #expect(polishA.system.contains("【用户背景】iOS 工程师"))
+        #expect(polishA.system.contains("Vercel、SaidDone"))
+        #expect(polishA.system.contains("【语气】casual"))
+        #expect(polishA.user.contains("<transcription>\nhello\n</transcription>"))
+        #expect(Polish.prompt("hello", .none).system == Polish.rules)
+
+        let translateA = Translate.prompt("你好", to: .english, contextA)
+        let translateB = Translate.prompt("你好", to: .english, contextB)
+        let translateBase = Translate.prompt("你好", to: .english, .none).system
+        #expect(translateA.system.hasPrefix(translateBase))
+        #expect(translateB.system.hasPrefix(translateBase))
+        #expect(translateA.system.contains("【语气】casual"))
+
+        let askA = Ask.prompt(request: "什么是队列", selection: "", contextA)
+        let askB = Ask.prompt(request: "什么是队列", selection: "", contextB)
+        let askBase = Ask.prompt(request: "什么是队列", selection: "", .none).system
+        #expect(askA.system.hasPrefix(askBase))
+        #expect(askB.system.hasPrefix(askBase))
+        #expect(askA.system.contains("【语气】casual"))
     }
 
     @Test func outputBudgetScalesWithInputWithinBounds() {
@@ -45,9 +65,22 @@ struct PromptTests {
 
     @Test func fillerDetection() {
         #expect(Transcript.isFillerOnly("嗯，那个……就是 呃"))
-        #expect(Transcript.isFillerOnly("um, uh, like"))
+        #expect(Transcript.isFillerOnly("um, uh"))
+        #expect(Transcript.isFillerOnly("um, uh, you know, I mean"))
+        #expect(Transcript.isFillerOnly("嗯um呃"))
         #expect(!Transcript.isFillerOnly("嗯 好的我知道了"))
+        #expect(!Transcript.isFillerOnly("好"))
+        #expect(!Transcript.isFillerOnly("好啊"))
+        #expect(!Transcript.isFillerOnly("那就好啊"))
+        #expect(!Transcript.isFillerOnly("那"))
+        #expect(!Transcript.isFillerOnly("就"))
+        #expect(!Transcript.isFillerOnly("一下"))
+        #expect(!Transcript.isFillerOnly("like"))
+        #expect(!Transcript.isFillerOnly("um, uh, like"))
         #expect(!Transcript.isFillerOnly("umbrella"))
+        #expect(!Transcript.isFillerOnly("hum"))
+        #expect(!Transcript.isFillerOnly("time and"))
+        #expect(!Transcript.isFillerOnly("uumh"))
     }
 
     @Test func askReplyNeverOverwritesTheSelectionUnlessItSaysEdit() {
@@ -111,8 +144,10 @@ struct AskIntentTests {
 struct SearchGateTests {
     @Test(arguments: [
         "今天上海天气怎么样", "最新的 Swift 版本是什么", "现在美元汇率多少", "苹果发布会新闻",
+        "现在北京几点了", "目前最好的开源大模型是什么", "今年诺贝尔奖得主是谁",
+        "查一下今天上海天气，帮我写一封提醒邮件",
         "what's the latest version of swift", "who won the game today", "current stock price of apple",
-        "what's the weather in tokyo",
+        "what's the weather in tokyo", "what happened in AI this week",
     ])
     func liveQuestionsPassTheGate(_ request: String) {
         #expect(SearchGate.needsLiveInfo(request))
@@ -121,8 +156,13 @@ struct SearchGateTests {
     @Test(arguments: [
         "什么是冒泡排序", "帮我解释一下 SwiftUI 的 state", "what is the capital of France",
         "write a haiku about the sea", "怎么在 vim 里搜索",
+        "帮我起草一封今天开会的邮件", "能帮我起草一封今天开会的邮件吗？",
+        "帮我写一份最近的工作周报", "帮我润色一下目前的自我介绍",
+        "我现在在开会，帮我回复一条消息", "帮我修改目前这个方案",
+        "draft an email for today's standup", "can you draft an email about today's meeting?",
+        "write a short update about our recent progress", "how do I type an underscore in markdown",
     ])
-    func timelessQuestionsDoNot(_ request: String) {
+    func timelessAndDraftingPromptsDoNot(_ request: String) {
         #expect(!SearchGate.needsLiveInfo(request))
     }
 }

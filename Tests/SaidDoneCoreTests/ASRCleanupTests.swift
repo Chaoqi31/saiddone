@@ -22,6 +22,32 @@ struct ASRCleanupTests {
     }
     @Test func keepsThanksInsideSentence() {
         #expect((ASRCleanup.strip("谢谢你帮我看这个问题")) == "谢谢你帮我看这个问题")
+        #expect((ASRCleanup.strip("非常谢谢")) == "非常谢谢")
+        #expect((ASRCleanup.strip("no thanks")) == "no thanks")
+        #expect((ASRCleanup.strip("I want to say thank you")) == "I want to say thank you")
+    }
+    @Test func neverWipesStandalonePoliteThanks() {
+        #expect(ASRCleanup.strip("谢谢") == "谢谢")
+        #expect(ASRCleanup.strip("谢谢。") == "谢谢")
+        #expect(ASRCleanup.strip("谢谢你") == "谢谢你")
+        #expect(ASRCleanup.strip("谢谢你！") == "谢谢你！")
+        #expect(ASRCleanup.strip("謝謝") == "謝謝")
+        #expect(ASRCleanup.strip("感谢") == "感谢")
+        #expect(ASRCleanup.strip("thank you") == "thank you")
+        #expect(ASRCleanup.strip("Thank you.") == "Thank you")
+        #expect(ASRCleanup.strip("thanks") == "thanks")
+        #expect(ASRCleanup.strip("Thanks!") == "Thanks!")
+        #expect(ASRCleanup.strip("谢谢，谢谢") == "谢谢")
+    }
+    @Test func stripsSubtitleWatermarksWithoutManglingNormalSpeech() {
+        #expect(ASRCleanup.strip("字幕由 Amara.org 社区提供") == "")
+        #expect(ASRCleanup.strip("今天讲到这里。字幕由 Amara.org 社区提供。") == "今天讲到这里")
+        #expect(ASRCleanup.strip("内容结束。字幕志愿者 杨茜") == "内容结束")
+        #expect(ASRCleanup.strip("本字幕仅供学习交流") == "")
+        #expect(ASRCleanup.strip("这个视频的字幕由AI自动生成") == "这个视频的字幕由AI自动生成")
+        #expect(ASRCleanup.strip("这个视频的字幕由团队提供") == "这个视频的字幕由团队提供")
+        #expect(ASRCleanup.strip("请检查本字幕文件的时间轴") == "请检查本字幕文件的时间轴")
+        #expect(ASRCleanup.strip("字幕志愿者招募开始了") == "字幕志愿者招募开始了")
     }
 }
 
@@ -34,7 +60,8 @@ struct ASRCleanupPropertyTests {
             return state
         }
         let fragments = ["嗯那个", "我觉得", "那个", "hello", "world", "，", "。", " ", "谢谢大家", "订阅",
-                         "请订阅频道", "感谢观看", "amazing", "视频", "結尾", "字幕 by", "3:2:1", "\n", "比如"]
+                         "请订阅频道", "感谢观看", "amazing", "视频", "結尾", "字幕由 Amara.org 社区提供",
+                         "本字幕文件", "字幕志愿者 杨茜", "谢谢", "谢谢你", "感谢", "thank you", "thanks", "\n", "比如"]
         for _ in 0..<200 {
             let text = (0..<(Int(next() % 12) + 1)).map { _ in fragments[Int(next() % UInt64(fragments.count))] }
                 .joined()

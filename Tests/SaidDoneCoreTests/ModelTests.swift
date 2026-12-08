@@ -81,6 +81,32 @@ struct PreferencesTests {
         #expect(p.tone(for: nil, site: "github.com.evil.example") == nil)
         #expect(p.tone(for: nil, site: "not a url") == nil)
         #expect(p.tone(for: nil, site: "file:///tmp") == nil)
+        #expect(p.tone(for: nil, site: "github.com") == "technical")
+        #expect(p.tone(for: nil, site: "  gist.github.com/path?q=1  ") == "brief")
+    }
+
+    @Test func hostParsingAcceptsBareDomainsAndRejectsInvalidInputs() {
+        #expect(Personalization.host("github.com") == "github.com")
+        #expect(Personalization.host("  GitHub.COM  ") == "github.com")
+        #expect(Personalization.host("gist.github.com/user/123?tab=raw") == "gist.github.com")
+        #expect(Personalization.host("docs.swift.org:8080/guide") == "docs.swift.org")
+        #expect(Personalization.host("localhost:3000") == "localhost")
+        #expect(Personalization.host("http://localhost:3000/app") == "localhost")
+        #expect(Personalization.host("https://Gist.GitHub.COM/x?q=1") == "gist.github.com")
+
+        #expect(Personalization.host(nil) == nil)
+        #expect(Personalization.host("") == nil)
+        #expect(Personalization.host("   ") == nil)
+        #expect(Personalization.host("github") == nil)
+        #expect(Personalization.host("github.") == nil)
+        #expect(Personalization.host(".github.com") == nil)
+        #expect(Personalization.host("a..b") == nil)
+        #expect(Personalization.host("not a url") == nil)
+        #expect(Personalization.host("mailto:user@github.com") == nil)
+        #expect(Personalization.host("user@github.com") == nil)
+        #expect(Personalization.host("about:blank") == nil)
+        #expect(Personalization.host("/tmp/page.html") == nil)
+        #expect(Personalization.host("file:///tmp") == nil)
     }
 
     @Test func aNewInstallStartsFromTheSystemLanguageAndRegion() {
