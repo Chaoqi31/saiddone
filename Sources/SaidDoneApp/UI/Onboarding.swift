@@ -173,7 +173,14 @@ private struct PermissionRow: View {
 private struct EnginesStep: View {
     let root: AppRoot
 
+    private var failedModels: [LocalModel] {
+        [root.settings.prefs.speech.localModel, root.settings.prefs.ai.localModel]
+            .compactMap { $0 }
+            .filter { root.library.failures[$0] != nil }
+    }
+
     var body: some View {
+        @Bindable var settings = root.settings
         VStack(alignment: .leading, spacing: 8) {
             StepHeader(title: tr("Choose your engines"),
                        detail: tr("One engine turns speech into words, the other cleans them up. The defaults work well; you can change them any time."))
@@ -181,6 +188,24 @@ private struct EnginesStep: View {
             Form {
                 SpeechSection(root: root)
                 AISection(root: root)
+                if !root.library.failures.isEmpty || settings.prefs.downloadMirror {
+                    Section {
+                        Toggle(isOn: $settings.prefs.downloadMirror) {
+                            Text(tr("Download models through hf-mirror.com"))
+                            Text(tr("Use this where Hugging Face is slow or blocked."))
+                        }
+                        if !failedModels.isEmpty, !settings.prefs.downloadMirror {
+                            Button(tr("Retry with hf-mirror")) {
+                                settings.prefs.downloadMirror = true
+                                for model in failedModels {
+                                    root.library.download(model, mirror: true)
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                    }
+                }
             }
             .formStyle(.grouped)
         }

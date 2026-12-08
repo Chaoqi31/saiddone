@@ -122,14 +122,34 @@ struct BrandMark: View {
     }
 }
 
-/// Names and icons of other apps, by bundle identifier.
+/// Names and icons of other apps, by bundle identifier (cached to avoid repeated LaunchServices lookups on re-render).
+@MainActor
 enum Apps {
+    private static var names: [String: String] = [:]
+    private static var icons: [String: NSImage] = [:]
+    private static var missingIcons: Set<String> = []
+
     static func name(_ bundleID: String) -> String {
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return bundleID }
-        return FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+        if let cached = names[bundleID] { return cached }
+        let resolved: String
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            resolved = FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+        } else {
+            resolved = bundleID
+        }
+        names[bundleID] = resolved
+        return resolved
     }
 
     static func icon(_ bundleID: String) -> NSImage? {
-        NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID).map { NSWorkspace.shared.icon(forFile: $0.path) }
+        if let cached = icons[bundleID] { return cached }
+        if missingIcons.contains(bundleID) { return nil }
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+            missingIcons.insert(bundleID)
+            return nil
+        }
+        let image = NSWorkspace.shared.icon(forFile: url.path)
+        icons[bundleID] = image
+        return image
     }
 }

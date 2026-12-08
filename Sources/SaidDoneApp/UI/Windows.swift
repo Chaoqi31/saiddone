@@ -206,10 +206,15 @@ private final class ClosureMenuItem: NSMenuItem {
 final class FloatingPanel: NSPanel {
     enum Placement { case bottom, center }
 
+    private var placement: Placement?
+    private var targetArea: NSRect?
+    private var needsInitialCenter = false
+
     init<Content: View>(_ content: Content) {
         super.init(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: true)
         level = .statusBar
         isFloatingPanel = true
+        isMovableByWindowBackground = true
         hidesOnDeactivate = false
         backgroundColor = .clear
         isOpaque = false
@@ -225,28 +230,62 @@ final class FloatingPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 
     /// The hosting controller resizes the panel whenever its content changes, keeping the top edge; keep the bottom
-    /// edge and the horizontal center instead, so the bar grows upward from where it was placed.
+    /// edge and the horizontal center instead, so the bar grows upward from where it was placed. On the first
+    /// non-zero layout after `present(at:)`, center using the real width so it never shifts right by half a panel.
     override func setFrame(_ frameRect: NSRect, display flag: Bool) {
         var rect = frameRect
-        if rect.size != frame.size, frame.size != .zero {
-            rect.origin = NSPoint(x: frame.midX - rect.width / 2, y: frame.minY)
+        if needsInitialCenter, rect.width > 0, rect.height > 0, let placement, let area = targetArea {
+            rect.origin = Self.origin(for: rect.size, placement: placement, in: area)
+            needsInitialCenter = false
+        } else if rect.size != frame.size {
+            if frame.size != .zero {
+                rect.origin = NSPoint(x: round(frame.midX - rect.width / 2), y: frame.minY)
+            } else if rect.width > 0, rect.height > 0, let placement, let area = targetArea {
+                rect.origin = Self.origin(for: rect.size, placement: placement, in: area)
+            }
         }
         super.setFrame(rect, display: flag)
     }
 
-    /// On the screen with the pointer, where the user is looking.
+    /// On the screen with the pointer, where the user is looking. Re-centers on the mouse screen whenever hidden and
+    /// presented again, and waits for the first non-zero layout if content hasn't been measured yet.
     func present(at placement: Placement) {
         let mouse = NSEvent.mouseLocation
         guard let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) ?? NSScreen.main
         else { return }
         let area = screen.visibleFrame
-        let size = frame.size
-        let origin = switch placement {
-        case .bottom: NSPoint(x: area.midX - size.width / 2, y: area.minY + 72)
-        case .center: NSPoint(x: area.midX - size.width / 2, y: area.minY + area.height * 0.55 - size.height / 2)
+        self.placement = placement
+        targetArea = area
+
+        if !isVisible {
+            contentViewController?.view.layoutSubtreeIfNeeded()
+            let fitted = contentViewController?.view.fittingSize ?? .zero
+            let size: NSSize = if fitted.width > 0, fitted.height > 0 {
+                fitted
+            } else if frame.width > 0, frame.height > 0 {
+                frame.size
+            } else {
+                .zero
+            }
+            if size.width > 0, size.height > 0 {
+                needsInitialCenter = false
+                super.setFrame(NSRect(origin: Self.origin(for: size, placement: placement, in: area), size: size), display: false)
+            } else {
+                needsInitialCenter = true
+            }
+        } else if self.screen != screen, frame.width > 0, frame.height > 0 {
+            super.setFrame(NSRect(origin: Self.origin(for: frame.size, placement: placement, in: area), size: frame.size), display: false)
         }
-        if !isVisible { setFrameOrigin(origin) }
         orderFrontRegardless()
+    }
+
+    static func origin(for size: NSSize, placement: Placement, in area: NSRect) -> NSPoint {
+        switch placement {
+        case .bottom:
+            NSPoint(x: round(area.midX - size.width / 2), y: round(area.minY + 72))
+        case .center:
+            NSPoint(x: round(area.midX - size.width / 2), y: round(area.minY + area.height * 0.55 - size.height / 2))
+        }
     }
 }
 

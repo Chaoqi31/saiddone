@@ -7,13 +7,14 @@ import SaidDoneCore
 @MainActor @Observable
 final class HistoryModel {
     var mode: Mode? { didSet { if mode != oldValue { reload(reset: true) } } }
-    var search = "" { didSet { if search != oldValue { reload(reset: true) } } }
+    var search = "" { didSet { if search != oldValue { scheduleSearchReload() } } }
     private(set) var entries: [HistoryEntry] = []
     private(set) var usage = UsageStats()
     private(set) var hasMore = false
 
     @ObservationIgnored let store: HistoryStore
     @ObservationIgnored private var loading: Task<Void, Never>?
+    @ObservationIgnored private var searchDebounce: Task<Void, Never>?
     @ObservationIgnored private let pageSize = 100
 
     init(store: HistoryStore) {
@@ -49,8 +50,23 @@ final class HistoryModel {
         NSWorkspace.shared.activateFileViewerSelecting([store.audioURL(entry.id)])
     }
 
+    private func scheduleSearchReload() {
+        searchDebounce?.cancel()
+        if search.isEmpty {
+            reload(reset: true)
+            return
+        }
+        searchDebounce = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(200))
+            guard let self, !Task.isCancelled else { return }
+            self.reload(reset: true)
+        }
+    }
+
     /// The latest query wins; a reload keeps as many rows as are already loaded, so paging survives new entries.
     private func reload(reset: Bool) {
+        searchDebounce?.cancel()
+        searchDebounce = nil
         let limit = reset ? pageSize : max(pageSize, entries.count)
         let query = HistoryQuery(mode: mode, search: search, limit: limit)
         loading?.cancel()

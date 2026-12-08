@@ -3,8 +3,8 @@ import Observation
 import SaidDoneCore
 import Security
 
-/// API keys, in one Keychain item. Read once at launch; every edit rewrites the item, so there is at most one
-/// Keychain prompt per launch for an app whose signature changed, instead of one per vendor.
+/// API keys, in one Keychain item. Read once at launch; edits debounce 300 ms before rewriting the item so typing
+/// doesn't hammer the Keychain, and `flush()` writes immediately on quit.
 @MainActor @Observable
 final class Vault {
     enum State: Equatable {
@@ -19,11 +19,15 @@ final class Vault {
     private(set) var saveFailure: OSStatus?
     private var keys: [VendorID: String] = [:]
     @ObservationIgnored private let item: KeychainItem?
+    @ObservationIgnored private let debounce: Duration
     @ObservationIgnored private var waiters: [CheckedContinuation<Void, Never>] = []
+    @ObservationIgnored private var writeTask: Task<Void, Never>?
+    @ObservationIgnored private var dirty = false
 
     /// `item` nil keeps keys in memory (tests, previews).
-    init(item: KeychainItem?) {
+    init(item: KeychainItem?, debounce: Duration = .milliseconds(300)) {
         self.item = item
+        self.debounce = debounce
         if item == nil { state = .ready }
     }
 
@@ -55,17 +59,41 @@ final class Vault {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard keys[vendor, default: ""] != trimmed else { return }
         keys[vendor] = trimmed.isEmpty ? nil : trimmed
-        guard let item else { return }
+        guard item != nil else { return }
+        dirty = true
+        writeTask?.cancel()
+        let delay = debounce
+        writeTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard let self, !Task.isCancelled else { return }
+            await self.writeNow()
+        }
+    }
+
+    /// Flushes any debounced Keychain edit synchronously (called before app termination so Cmd+Q never loses a key).
+    func flush() {
+        writeTask?.cancel()
+        writeTask = nil
+        guard dirty, let item else { return }
+        dirty = false
         let snapshot = keys
-        Task {
-            do {
-                try await item.write(snapshot)
-                saveFailure = nil
-            } catch let error as KeychainItem.Failure {
-                saveFailure = error.status
-            } catch {
-                saveFailure = errSecInternalError
-            }
+        do {
+            try item.writeSync(snapshot)
+            saveFailure = nil
+        } catch {
+            saveFailure = error.status
+        }
+    }
+
+    private func writeNow() async {
+        guard dirty, let item else { return }
+        dirty = false
+        let snapshot = keys
+        do {
+            try await item.write(snapshot)
+            saveFailure = nil
+        } catch {
+            saveFailure = error.status
         }
     }
 
@@ -99,6 +127,10 @@ actor KeychainItem {
     }
 
     func write(_ keys: [VendorID: String]) throws(Failure) {
+        try writeSync(keys)
+    }
+
+    nonisolated func writeSync(_ keys: [VendorID: String]) throws(Failure) {
         let data = (try? JSONEncoder().encode(Dictionary(uniqueKeysWithValues: keys.map { ($0.key.rawValue, $0.value) })))
             ?? Data()
         let update = SecItemUpdate(baseQuery as CFDictionary, [kSecValueData as String: data] as CFDictionary)
@@ -115,7 +147,7 @@ actor KeychainItem {
         SecItemDelete(baseQuery as CFDictionary)
     }
 
-    private var baseQuery: [String: Any] {
+    private nonisolated var baseQuery: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: service,
          kSecAttrAccount as String: account]

@@ -303,6 +303,13 @@ private struct ModelRow: View {
                 .frame(width: 36, alignment: .trailing)
             Button(tr("Cancel")) { library.cancel(model) }
         } else {
+            if library.failures[model] != nil, !root.settings.prefs.downloadMirror {
+                Button(tr("Retry with hf-mirror")) {
+                    root.settings.prefs.downloadMirror = true
+                    library.download(model, mirror: true)
+                    select()
+                }
+            }
             Button(tr("Download")) {
                 library.download(model, mirror: root.settings.prefs.downloadMirror)
                 select()

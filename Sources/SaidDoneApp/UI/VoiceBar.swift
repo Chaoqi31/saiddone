@@ -111,15 +111,24 @@ private struct Waveform: View {
     let levels: [Float]
 
     var body: some View {
-        HStack(spacing: 2) {
-            ForEach(levels.indices, id: \.self) { index in
-                Capsule()
-                    .fill(.red.opacity(0.85))
-                    .frame(width: 3, height: max(3, CGFloat(levels[index]) * 22))
+        Canvas { context, size in
+            let barWidth: CGFloat = 3
+            let spacing: CGFloat = 2
+            let maxBars = max(1, Int((size.width + spacing) / (barWidth + spacing)))
+            let visible = levels.suffix(maxBars)
+            guard !visible.isEmpty else { return }
+            let totalWidth = CGFloat(visible.count) * barWidth + CGFloat(max(0, visible.count - 1)) * spacing
+            let startX = max(0, (size.width - totalWidth) / 2)
+            let midY = size.height / 2
+            let fill = GraphicsContext.Shading.color(.red.opacity(0.85))
+            for (index, level) in visible.enumerated() {
+                let height = max(3, min(size.height, CGFloat(level) * size.height))
+                let x = startX + CGFloat(index) * (barWidth + spacing)
+                let rect = CGRect(x: x, y: midY - height / 2, width: barWidth, height: height)
+                context.fill(Path(roundedRect: rect, cornerRadius: barWidth / 2), with: fill)
             }
         }
         .frame(maxWidth: .infinity)
-        .animation(.easeOut(duration: 0.08), value: levels)
         .accessibilityHidden(true)
     }
 }
@@ -186,7 +195,13 @@ struct NoticeRow: View {
                     root.dictation.dismissNotice()
                 }
             }
-            if reason != .missingCredential, reason != .modelMissing {
+            switch reason {
+            case .unauthorized, .unsupported, .missingCredential, .modelMissing:
+                Button(tr("Speech & AI")) {
+                    root.dictation.dismissNotice()
+                    root.windows.showMain(.engines)
+                }
+            default:
                 Button(tr("Retry")) {
                     root.dictation.dismissNotice()
                     root.dictation.retry(entry)
@@ -202,7 +217,11 @@ struct NoticeRow: View {
                 root.dictation.dismissNotice()
                 root.windows.showMain(.microphone)
             }
-        case .copied, .nothingHeard, .retryUnavailable, .learned:
+        case .learned:
+            Button(tr("Undo")) {
+                root.dictation.undoLastLearned()
+            }
+        case .copied, .nothingHeard, .retryUnavailable:
             EmptyView()
         }
     }

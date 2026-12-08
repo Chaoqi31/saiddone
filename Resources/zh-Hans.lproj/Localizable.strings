@@ -225,6 +225,7 @@
 "The AI removes filler words and false starts, fixes punctuation, translates and answers. On this Mac needs Apple silicon and about 3 GB of memory." = "AI 负责去掉口头禅和说错的部分、修正标点，以及翻译和回答问题。在这台 Mac 上运行需要 Apple 芯片和约 3 GB 内存。";
 "Download models through hf-mirror.com" = "通过 hf-mirror.com 下载模型";
 "Use this where Hugging Face is slow or blocked." = "在 Hugging Face 访问缓慢或无法访问时使用。";
+"Retry with hf-mirror" = "使用 hf-mirror 重试";
 "Use a proxy for cloud services" = "云端服务使用代理";
 "Host" = "主机";
 "Port" = "端口";
