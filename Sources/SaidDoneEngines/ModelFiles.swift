@@ -77,6 +77,7 @@ public struct ModelFiles: Sendable {
             if free < model.approximateBytes + 500_000_000 { throw DownloadError.notEnoughSpace(needed: model.approximateBytes) }
 
             let endpoint = mirror ? "https://hf-mirror.com" : "https://huggingface.co"
+            prepareFolder(for: model)
             if let proxy {
                 let session = HTTP.downloadSession(proxy: proxy)
                 defer { session.finishTasksAndInvalidate() }
@@ -109,6 +110,7 @@ public struct ModelFiles: Sendable {
 
     func downloadViaSession(_ model: LocalModel, endpoint: String, session: URLSession,
                             progress: @escaping @Sendable (Double) -> Void) async throws {
+        prepareFolder(for: model)
         switch model {
         case let .whisper(whisper):
             let repo = "argmaxinc/whisperkit-coreml"
@@ -188,11 +190,29 @@ public struct ModelFiles: Sendable {
         try? FileManager.default.removeItem(at: dismissedMarker(model))
     }
 
+    func prepareFolder(for model: LocalModel) {
+        let dir = folder(model)
+        if Self.isBrokenSymlink(dir) {
+            try? FileManager.default.removeItem(at: dir)
+        } else if case .qwenASR = model, Self.isSymlink(dir), !Self.hasWeights(dir) {
+            try? FileManager.default.removeItem(at: dir)
+        }
+        if case .whisper = model {
+            let repoDir = root.appending(path: "models/argmaxinc/whisperkit-coreml", directoryHint: .isDirectory)
+            let tokenizerDir = root.appending(path: "models/\(Self.whisperTokenizer)", directoryHint: .isDirectory)
+            if Self.isBrokenSymlink(repoDir) { try? FileManager.default.removeItem(at: repoDir) }
+            if Self.isBrokenSymlink(tokenizerDir) { try? FileManager.default.removeItem(at: tokenizerDir) }
+        }
+    }
+
     /// Points our folder at a snapshot another app already finished. Copying the weights would spend another 2.3 GB.
     @discardableResult
     private func linkExternal(_ model: QwenASRModel) -> Bool {
         let folder = folder(.qwenASR(model))
-        if Self.isSymlink(folder), Self.hasWeights(folder) { return true }
+        if Self.isSymlink(folder) {
+            if Self.hasWeights(folder) { return true }
+            try? FileManager.default.removeItem(at: folder)
+        }
         guard adoptsExternalModels, !isDismissed(model),
               let snapshot = externalASR.snapshot(repoID: model.rawValue) else { return false }
         if FileManager.default.fileExists(atPath: folder.path) { return false }
@@ -214,6 +234,12 @@ public struct ModelFiles: Sendable {
 
     static func isSymlink(_ url: URL) -> Bool {
         (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil
+    }
+
+    static func isBrokenSymlink(_ url: URL) -> Bool {
+        guard isSymlink(url) else { return false }
+        var isDir: ObjCBool = false
+        return !(FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue)
     }
 }
 
@@ -268,12 +294,19 @@ enum HubProxyDownloader {
                               progress: @escaping @Sendable (Double) -> Void) async throws {
         let base = endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let fm = FileManager.default
+        if ModelFiles.isBrokenSymlink(destination) {
+            try fm.removeItem(at: destination)
+        }
         try fm.createDirectory(at: destination, withIntermediateDirectories: true)
         let total = max(1, filenames.count)
         for (index, relative) in filenames.enumerated() {
             try Task.checkCancellation()
             let target = destination.appending(path: relative)
-            try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let parent = target.deletingLastPathComponent()
+            if ModelFiles.isBrokenSymlink(parent) {
+                try fm.removeItem(at: parent)
+            }
+            try fm.createDirectory(at: parent, withIntermediateDirectories: true)
             let encoded = relative
                 .split(separator: "/", omittingEmptySubsequences: false)
                 .map { String($0).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0) }
@@ -291,7 +324,7 @@ enum HubProxyDownloader {
             guard (200..<300).contains(http.statusCode) else {
                 throw DownloadError.failed("HTTP \(http.statusCode) downloading \(relative)")
             }
-            if fm.fileExists(atPath: target.path) {
+            if fm.fileExists(atPath: target.path) || ModelFiles.isSymlink(target) {
                 try fm.removeItem(at: target)
             }
             try fm.moveItem(at: tempURL, to: target)

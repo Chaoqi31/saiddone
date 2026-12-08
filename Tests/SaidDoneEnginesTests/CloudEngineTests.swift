@@ -142,6 +142,44 @@ struct OpenAICompatibleTests {
         #expect(recoveringTimeout.received.count == 2)
     }
 
+    @Test func quotaExhausted429FailsFastAsRejectedWhileRateLimit429Retries() async {
+        let insufficientQuota = StubServer { _ in
+            .json([
+                "error": [
+                    "message": "You exceeded your current quota, please check your plan and billing details.",
+                    "type": "insufficient_quota",
+                    "code": "insufficient_quota",
+                ],
+            ], status: 429)
+        }
+        #expect(await failure { _ = try await chat(insufficientQuota, .openAI).reply(to: prompt) }
+                == .rejected("You exceeded your current quota, please check your plan and billing details."))
+        #expect(insufficientQuota.received.count == 1, "quota exhaustion must fail fast with 0 retries")
+
+        let noCredits = StubServer { _ in
+            .json([
+                "error": [
+                    "message": "No credits remaining on this account.",
+                    "code": "credit_balance_exhausted",
+                ],
+            ], status: 429)
+        }
+        #expect(await failure { _ = try await chat(noCredits, .standard).reply(to: prompt) }
+                == .rejected("No credits remaining on this account."))
+        #expect(noCredits.received.count == 1)
+
+        let throttled = StubServer { _ in
+            .json([
+                "error": [
+                    "message": "Rate limit reached for requests per min (RPM). Please try again in 1s.",
+                    "code": "rate_limit_exceeded",
+                ],
+            ], status: 429)
+        }
+        #expect(await failure { _ = try await chat(throttled, .openAI).reply(to: prompt) } == .rateLimited)
+        #expect(throttled.received.count == 3, "normal rate-limit 429 must still retry twice")
+    }
+
     @Test func offlineDnsAndTlsErrorsFailFastWithoutRetrying() async {
         let failFastCodes: [URLError.Code] = [
             .notConnectedToInternet,

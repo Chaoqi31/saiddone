@@ -187,8 +187,16 @@ struct EnginesTests {
 
 struct WhisperKitOptionsTests {
     @Test func decodingOptionsAdaptToAudioDuration() {
+        let subSecond = AudioSamples(samples: [Float](repeating: 0, count: Int(0.5 * 16_000)))
+        let subSecondOpts = WhisperKitTranscriber.decodingOptions(for: subSecond, hints: RecognitionHints(language: .chinese))
+        #expect(subSecondOpts.windowClipTime == 0)
+        #expect(subSecondOpts.withoutTimestamps == true)
+        #expect(subSecondOpts.temperatureFallbackCount == 2)
+        #expect(subSecondOpts.chunkingStrategy == nil)
+
         let shortAudio = AudioSamples(samples: [Float](repeating: 0, count: Int(10 * 16_000)))
         let shortOpts = WhisperKitTranscriber.decodingOptions(for: shortAudio, hints: RecognitionHints(language: .chinese))
+        #expect(shortOpts.windowClipTime == 0)
         #expect(shortOpts.withoutTimestamps == true)
         #expect(shortOpts.temperatureFallbackCount == 2)
         #expect(shortOpts.chunkingStrategy == nil)
@@ -197,6 +205,7 @@ struct WhisperKitOptionsTests {
 
         let midAudio = AudioSamples(samples: [Float](repeating: 0, count: Int(29 * 16_000)))
         let midOpts = WhisperKitTranscriber.decodingOptions(for: midAudio, hints: RecognitionHints())
+        #expect(midOpts.windowClipTime == 0)
         #expect(midOpts.withoutTimestamps == false)
         #expect(midOpts.temperatureFallbackCount == 2)
         #expect(midOpts.chunkingStrategy == nil)
@@ -204,6 +213,7 @@ struct WhisperKitOptionsTests {
 
         let longAudio = AudioSamples(samples: [Float](repeating: 0, count: Int(45 * 16_000)))
         let longOpts = WhisperKitTranscriber.decodingOptions(for: longAudio, hints: RecognitionHints())
+        #expect(longOpts.windowClipTime == 0)
         #expect(longOpts.withoutTimestamps == false)
         #expect(longOpts.temperatureFallbackCount == 2)
         #expect(longOpts.chunkingStrategy == .vad)
@@ -334,5 +344,54 @@ struct ModelFilesTests {
         let folder = files.folder(.qwenASR(.qwen3_1_7B_8bit))
         #expect(ModelFiles.hasWeights(folder))
         #expect(!FileManager.default.fileExists(atPath: folder.appending(path: "README.md").path))
+    }
+
+    @Test func danglingQwenASRSymlinkRecoversOnAdoptionAndDownload() async throws {
+        let root = try temporaryDirectory()
+        let fm = FileManager.default
+        let deadTarget = root.appending(path: "deleted-external-app/snapshots/dead")
+        let model = LocalModel.qwenASR(.qwen3_1_7B_8bit)
+
+        let snapshot = root.appending(path: "hub/models--mlx-community--Qwen3-ASR-1.7B-8bit/snapshots/fresh")
+        try fm.createDirectory(at: snapshot, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: snapshot.appending(path: "config.json"))
+        try Data("weights".utf8).write(to: snapshot.appending(path: "model.safetensors"))
+
+        let adoptFiles = ModelFiles(root: root.appending(path: "ModelsAdopt"), adoptsExternalModels: true,
+                                    externalASR: QwenASRLocator(roots: [root.appending(path: "hub")]))
+        let adoptFolder = adoptFiles.folder(model)
+        try fm.createDirectory(at: adoptFolder.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: adoptFolder, withDestinationURL: deadTarget)
+        #expect(ModelFiles.isBrokenSymlink(adoptFolder))
+        #expect(adoptFiles.adoptExternal(.qwen3_1_7B_8bit))
+        #expect(ModelFiles.isSymlink(adoptFolder))
+        #expect(adoptFolder.resolvingSymlinksInPath().standardizedFileURL.path == snapshot.standardizedFileURL.path)
+        #expect(adoptFiles.isInstalled(model))
+
+        let downloadFiles = ModelFiles(root: root.appending(path: "ModelsDownload"))
+        let downloadFolder = downloadFiles.folder(model)
+        try fm.createDirectory(at: downloadFolder.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: downloadFolder, withDestinationURL: deadTarget)
+        #expect(!downloadFiles.isInstalled(model))
+        #expect(ModelFiles.isSymlink(downloadFolder), "read-only install check must not mutate disk")
+
+        downloadFiles.prepareFolder(for: model)
+        #expect(!ModelFiles.isSymlink(downloadFolder))
+        try fm.createDirectory(at: downloadFolder, withIntermediateDirectories: true)
+        try fm.removeItem(at: downloadFolder)
+
+        try fm.createSymbolicLink(at: downloadFolder, withDestinationURL: deadTarget)
+        let server = StubServer { received in
+            let path = received.request.url?.path ?? ""
+            if path.hasSuffix("/api/models/mlx-community/Qwen3-ASR-1.7B-8bit/revision/main") {
+                return .json(["siblings": [["rfilename": "config.json"], ["rfilename": "model.safetensors"]]])
+            }
+            if path.hasSuffix("/resolve/main/config.json") { return .http(200, body: Data("{}".utf8)) }
+            if path.hasSuffix("/resolve/main/model.safetensors") { return .http(200, body: Data("weights".utf8)) }
+            return .http(404)
+        }
+        try await downloadFiles.downloadViaSession(model, endpoint: "https://\(server.host)", session: server.session) { _ in }
+        #expect(!ModelFiles.isSymlink(downloadFolder))
+        #expect(ModelFiles.hasWeights(downloadFolder))
     }
 }

@@ -77,10 +77,34 @@ enum HTTP {
         switch status {
         case 401, 403: .unauthorized
         case 408: .timedOut
-        case 429: .rateLimited
+        case 429:
+            isQuotaExhausted(in: body)
+                ? .rejected(message(in: body) ?? "HTTP 429")
+                : .rateLimited
         case 500...599: .serverBusy
         default: .rejected(message(in: body) ?? "HTTP \(status)")
         }
+    }
+
+    static func isQuotaExhausted(in body: Data) -> Bool {
+        guard !body.isEmpty else { return false }
+        let raw = String(decoding: body.prefix(2048), as: UTF8.self).lowercased()
+        let decoded = message(in: body)?.lowercased() ?? ""
+        let markers = [
+            "insufficient_quota",
+            "credit_balance_exhausted",
+            "quota_exceeded",
+            "insufficient_balance",
+            "insufficient balance",
+            "billing_hard_limit_reached",
+            "exceeded your current quota",
+            "out of credits",
+            "no credits remaining",
+            "credit balance is too low",
+            "credit balance exhausted",
+            "余额不足",
+        ]
+        return markers.contains { raw.contains($0) || decoded.contains($0) }
     }
 
     static func error(_ error: URLError) -> EngineError {

@@ -45,6 +45,8 @@ actor WhisperKitTranscriber: Transcriber, LocalEngine {
             detectLanguage: hints.language == nil,
             skipSpecialTokens: true,
             withoutTimestamps: audio.duration < 28,
+            // WhisperKit defaults windowClipTime to 1.0s, skipping the decode loop on trimmed clips <= 1.0s.
+            windowClipTime: 0,
             suppressBlank: true,
             chunkingStrategy: audio.duration > 30 ? .vad : nil
         )
