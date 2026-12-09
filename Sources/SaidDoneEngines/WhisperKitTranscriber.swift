@@ -7,6 +7,7 @@ actor WhisperKitTranscriber: Transcriber, LocalEngine {
     private let model: WhisperModel
     private let files: ModelFiles
     private var loading: Task<Loaded, any Error>?
+    private var cachedPrompt: (text: String, tokens: [Int])?
 
     /// WhisperKit is not Sendable; the instance never leaves this actor.
     private struct Loaded: @unchecked Sendable { let kit: WhisperKit }
@@ -29,7 +30,13 @@ actor WhisperKitTranscriber: Transcriber, LocalEngine {
             }
             var options = Self.decodingOptions(for: audio, hints: hints)
             if let tokenizer = kit.tokenizer, let prompt = hints.prompt {
-                options.promptTokens = tokenizer.encode(text: prompt).filter { $0 < tokenizer.specialTokens.specialTokenBegin }
+                if let cached = cachedPrompt, cached.text == prompt {
+                    options.promptTokens = cached.tokens
+                } else {
+                    let tokens = tokenizer.encode(text: prompt).filter { $0 < tokenizer.specialTokens.specialTokenBegin }
+                    cachedPrompt = (prompt, tokens)
+                    options.promptTokens = tokens
+                }
             }
             let results = try await kit.transcribe(audioArray: audio.samples, decodeOptions: options)
             return results.map(\.text).joined(separator: " ")

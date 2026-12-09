@@ -182,6 +182,26 @@ struct EnginesTests {
 
         await engines.prewarm(EngineSetup(speech: speech, ai: AISetup(.cloud(endpoint), key: "good-2", proxy: nil)))
         #expect(server.received.count == 3)
+        #expect(server.received.allSatisfy { $0.request.httpMethod == "HEAD" })
+    }
+
+    @Test func primeFallsBackFrom405HeadToGetAndRemembersHost() async throws {
+        let server = StubServer { received in
+            if received.request.httpMethod == "HEAD" { return .http(405) }
+            return .json(["data": [["id": "m1"]]])
+        }
+        let engines = Engines(files: ModelFiles(root: try temporaryDirectory()),
+                              makeSession: { _ in server.session },
+                              idleTimeout: nil)
+        let endpoint = CloudEndpoint(vendor: "zhipu", baseURL: server.baseURL, model: "glm-5.3-flash")
+        let speech = SpeechSetup(.volcengine(appID: ""), key: "", proxy: nil)
+
+        await engines.prewarm(EngineSetup(speech: speech, ai: AISetup(.cloud(endpoint), key: "k1", proxy: nil)))
+        #expect(server.received.map(\.request.httpMethod) == ["HEAD", "GET"])
+
+        // Switching key misses prime TTL cache, but host remembers HEAD is unsupported and sends GET directly.
+        await engines.prewarm(EngineSetup(speech: speech, ai: AISetup(.cloud(endpoint), key: "k2", proxy: nil)))
+        #expect(server.received.map(\.request.httpMethod) == ["HEAD", "GET", "GET"])
     }
 }
 

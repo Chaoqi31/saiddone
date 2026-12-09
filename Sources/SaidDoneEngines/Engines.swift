@@ -113,6 +113,7 @@ public actor Engines {
     private var sessions: [Proxy?: URLSession] = [:]
     private var primed: [PrimeKey: ContinuousClock.Instant] = [:]
     private var priming: Set<PrimeKey> = []
+    private var headUnsupportedBaseURLs: Set<URL> = []
     private var idleEvictionTask: Task<Void, Never>?
     private let memoryPressureMonitor: MemoryPressureMonitor
 
@@ -366,7 +367,11 @@ public actor Engines {
         guard priming.insert(cacheKey).inserted else { return }
         defer { priming.remove(cacheKey) }
         do {
-            try await transport(endpoint, key: key, proxy: proxy).prime()
+            let preferGET = headUnsupportedBaseURLs.contains(endpoint.baseURL)
+            let headRejected = try await transport(endpoint, key: key, proxy: proxy).prime(preferGET: preferGET)
+            if headRejected {
+                headUnsupportedBaseURLs.insert(endpoint.baseURL)
+            }
             primed[cacheKey] = ContinuousClock.now
         } catch {
         }

@@ -69,18 +69,20 @@ struct OpenAICompatible: Sendable {
 
     func transcribe(model: String, audio: EncodedAudio, hints: RecognitionHints) async throws(EngineError) -> String {
         let boundary = "SaidDone-\(UUID().uuidString)"
+        let prompt = hints.prompt
         var body = Data()
+        body.reserveCapacity(audio.data.count + 512 + (prompt?.utf8.count ?? 0))
         func field(_ name: String, _ value: String) {
-            body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n".utf8))
+            body.append(contentsOf: "--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n".utf8)
         }
         field("model", model)
         field("response_format", "json")
         if let language = hints.language { field("language", language.rawValue) }
-        if let prompt = hints.prompt { field("prompt", prompt) }
-        body.append(Data(("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\(audio.filename)\"\r\n"
-            + "Content-Type: \(audio.mimeType)\r\n\r\n").utf8))
+        if let prompt { field("prompt", prompt) }
+        body.append(contentsOf: ("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\(audio.filename)\"\r\n"
+            + "Content-Type: \(audio.mimeType)\r\n\r\n").utf8)
         body.append(audio.data)
-        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        body.append(contentsOf: "\r\n--\(boundary)--\r\n".utf8)
 
         var request = request("audio/transcriptions", method: "POST", timeout: 120)
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
@@ -101,8 +103,27 @@ struct OpenAICompatible: Sendable {
         return list.compactMap { $0["id"] as? String }.sorted()
     }
 
-    func prime() async throws(EngineError) {
-        _ = try await HTTP.send(request("models", method: "GET", timeout: 15), on: session)
+    /// Lightweight connection keep-alive: prefers `HEAD /models` (zero response payload) and falls back to
+    /// `GET /models` only on `405`/`501`, returning `true` if `HEAD` was rejected so the caller skips it next time.
+    @discardableResult
+    func prime(preferGET: Bool = false) async throws(EngineError) -> Bool {
+        if !preferGET {
+            switch try await HTTP.performOnce(request("models", method: "HEAD", timeout: 8), on: session) {
+            case .success:
+                return false
+            case let .rejected(status, _, error):
+                guard status == 405 || status == 501 else { throw error }
+                // Server rejects HEAD; fall back to single non-retrying GET and tell caller to remember.
+                switch try await HTTP.performOnce(request("models", method: "GET", timeout: 10), on: session) {
+                case .success: return true
+                case let .rejected(_, _, getError): throw getError
+                }
+            }
+        }
+        switch try await HTTP.performOnce(request("models", method: "GET", timeout: 10), on: session) {
+        case .success: return preferGET
+        case let .rejected(_, _, error): throw error
+        }
     }
 
     private func request(_ path: String, method: String, timeout: TimeInterval) -> URLRequest {

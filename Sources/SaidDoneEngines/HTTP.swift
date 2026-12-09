@@ -42,6 +42,26 @@ enum HTTP {
         }
     }
 
+    /// Single non-retrying probe (for lightweight connection prewarm where retries would waste sockets/time).
+    static func performOnce(_ request: URLRequest, on session: URLSession) async throws(EngineError) -> Outcome {
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else { throw EngineError.badResponse }
+            if (200..<300).contains(http.statusCode) { return .success(data, http) }
+            let failure = error(status: http.statusCode, body: data)
+            if case .rejected = failure {
+                return .rejected(status: http.statusCode, body: data, error: failure)
+            }
+            throw failure
+        } catch let error as URLError {
+            throw Self.error(error)
+        } catch let error as EngineError {
+            throw error
+        } catch {
+            throw Task.isCancelled ? .cancelled : .badResponse
+        }
+    }
+
     static func perform(_ request: URLRequest, on session: URLSession) async throws(EngineError) -> Outcome {
         var attempt = 0
         while true {
