@@ -4,51 +4,131 @@ import SwiftUI
 struct AnswerPanelView: View {
     let panel: AnswerPanel
 
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var retainedAnswer: AnswerPanel.Answer?
+
+    private var activeAnswer: AnswerPanel.Answer? { panel.current ?? retainedAnswer }
+    private var isShowing: Bool { panel.current != nil }
+
     var body: some View {
-        if let answer = panel.current {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "sparkles").foregroundStyle(.purple)
-                    Text(verbatim: answer.question)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                    Spacer(minLength: 0)
-                    Button(action: panel.close) { Image(systemName: "xmark") }
-                        .buttonStyle(.borderless)
-                        .help(tr("Close (Esc)"))
-                        .accessibilityLabel(tr("Close"))
-                }
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(Array(Self.parseBlocks(answer.text).enumerated()), id: \.offset) { _, block in
-                            MarkdownBlockView(block: block)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(maxHeight: 360)
-                .fixedSize(horizontal: false, vertical: true)
-                HStack {
-                    Spacer()
-                    Button(action: panel.copy) {
-                        if panel.copied {
-                            Label(tr("Copied"), systemImage: "checkmark")
-                        } else {
-                            Text(tr("Copy"))
-                        }
-                    }
-                    Button(tr("Insert")) { panel.insert() }
-                        .buttonStyle(.borderedProminent)
-                }
-                .controlSize(.small)
+        Group {
+            if let answer = activeAnswer {
+                card(for: answer)
+                    .scaleEffect(isShowing || reduceMotion ? 1.0 : 0.97)
+                    .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.84), value: isShowing)
             }
-            .padding(16)
-            .frame(width: 480)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(.white.opacity(0.12)))
-            .padding(12)
         }
+        .onAppear {
+            if let current = panel.current { retainedAnswer = current }
+        }
+        .onChange(of: panel.current) { _, newValue in
+            if let newValue { retainedAnswer = newValue }
+        }
+        .task(id: isShowing) {
+            if isShowing {
+                if let current = panel.current { retainedAnswer = current }
+                return
+            }
+            // Hold the last card while FloatingPanel finishes its 0.14s fade-out.
+            try? await Task.sleep(for: .milliseconds(220))
+            guard !Task.isCancelled, !isShowing else { return }
+            retainedAnswer = nil
+        }
+    }
+
+    private func card(for answer: AnswerPanel.Answer) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color.purple.opacity(colorScheme == .dark ? 0.22 : 0.11))
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(Color.purple.opacity(colorScheme == .dark ? 0.34 : 0.18), lineWidth: 0.7)
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(
+                            LinearGradient(
+                                colors: [
+                                    Color(red: 0.60, green: 0.36, blue: 0.97),
+                                    Color(red: 0.75, green: 0.44, blue: 0.99),
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                }
+                .frame(width: 24, height: 24)
+
+                Text(verbatim: answer.question)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+
+                Spacer(minLength: 8)
+
+                AnswerCloseButton(action: panel.close)
+                    .help(tr("Close (Esc)"))
+                    .accessibilityLabel(tr("Close"))
+            }
+
+            Rectangle()
+                .fill(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.07))
+                .frame(height: 0.5)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(Self.parseBlocks(answer.text).enumerated()), id: \.offset) { _, block in
+                        MarkdownBlockView(block: block)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 360)
+            .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 8) {
+                Spacer()
+                Button(action: panel.copy) {
+                    HStack(spacing: 5) {
+                        Image(systemName: panel.copied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(panel.copied ? Color.green : Color.secondary)
+                            .contentTransition(.symbolEffect(.replace))
+                        Text(panel.copied ? tr("Copied") : tr("Copy"))
+                            .contentTransition(.opacity)
+                    }
+                }
+                .buttonStyle(AnswerActionButtonStyle(prominent: false, highlighted: panel.copied))
+                .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.78), value: panel.copied)
+
+                Button(action: { panel.insert() }) {
+                    Text(tr("Insert"))
+                }
+                .buttonStyle(AnswerActionButtonStyle(prominent: true))
+            }
+            .padding(.top, 2)
+        }
+        .padding(16)
+        .frame(width: 480)
+        .background(.regularMaterial, in: shape)
+        .overlay {
+            shape.strokeBorder(
+                LinearGradient(
+                    colors: colorScheme == .dark
+                        ? [.white.opacity(0.22), .white.opacity(0.08), .white.opacity(0.05)]
+                        : [.white.opacity(0.80), .black.opacity(0.05), .black.opacity(0.11)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                ),
+                lineWidth: 0.8
+            )
+            .allowsHitTesting(false)
+        }
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.36 : 0.14), radius: 18, y: 8)
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.20 : 0.06), radius: 3, y: 1)
+        .padding(20)
     }
 
     enum MarkdownBlock: Equatable {
@@ -212,6 +292,7 @@ private struct MarkdownBlockView: View {
                     .foregroundStyle(.secondary)
                 Text(AnswerPanelView.render(text))
                     .font(.system(size: 13))
+                    .lineSpacing(2.5)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -223,6 +304,7 @@ private struct MarkdownBlockView: View {
                     .foregroundStyle(.secondary)
                 Text(AnswerPanelView.render(text))
                     .font(.system(size: 13))
+                    .lineSpacing(2.5)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -252,6 +334,7 @@ private struct MarkdownBlockView: View {
         case let .paragraph(text):
             Text(AnswerPanelView.render(text))
                 .font(.system(size: 13))
+                .lineSpacing(2.5)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -263,5 +346,78 @@ private struct MarkdownBlockView: View {
         case 2: 14.5
         default: 13.5
         }
+    }
+}
+
+private struct AnswerCloseButton: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .font(.system(size: 10.5, weight: .semibold))
+        }
+        .buttonStyle(AnswerCloseButtonStyle())
+    }
+}
+
+private struct AnswerCloseButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovering = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(isHovering ? Color.primary : Color.secondary)
+            .frame(width: 24, height: 24)
+            .background(
+                Circle().fill(Color.primary.opacity(configuration.isPressed ? 0.14 : (isHovering ? 0.08 : 0.0)))
+            )
+            .contentShape(Circle())
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.90 : 1.0)
+            .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.74), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovering)
+            .onHover { isHovering = $0 }
+    }
+}
+
+private struct AnswerActionButtonStyle: ButtonStyle {
+    let prominent: Bool
+    var highlighted = false
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovering = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        configuration.label
+            .font(.system(size: 12, weight: prominent ? .semibold : .medium))
+            .foregroundStyle(prominent ? Color.white : (highlighted ? Color.green : Color.primary))
+            .padding(.horizontal, 12)
+            .frame(height: 26)
+            .background {
+                if prominent {
+                    shape.fill(Color.accentColor.opacity(configuration.isPressed ? 0.82 : (isHovering ? 0.94 : 1.0)))
+                } else if highlighted {
+                    shape.fill(Color.green.opacity(colorScheme == .dark ? 0.18 : 0.12))
+                } else {
+                    let base = colorScheme == .dark ? 0.10 : 0.06
+                    let hover = colorScheme == .dark ? 0.16 : 0.10
+                    shape.fill(Color.primary.opacity(configuration.isPressed ? hover + 0.04 : (isHovering ? hover : base)))
+                }
+            }
+            .overlay {
+                shape.strokeBorder(
+                    prominent
+                        ? Color.white.opacity(0.22)
+                        : (highlighted ? Color.green.opacity(0.32) : Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.10)),
+                    lineWidth: 0.7
+                )
+            }
+            .contentShape(shape)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.95 : 1.0)
+            .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.74), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovering)
+            .onHover { isHovering = $0 }
     }
 }

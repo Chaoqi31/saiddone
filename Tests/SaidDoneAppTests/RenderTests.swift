@@ -75,21 +75,121 @@ struct RenderTests {
     @Test(arguments: ["en", "zh-Hans"])
     func voiceBarAndAnswer(_ language: String) throws {
         use(language)
-        let rows: [(String, AnyView)] = [
-            ("recording", AnyView(RecordingRow(root: root, mode: .dictation, style: .toggle, since: .now.addingTimeInterval(-7)))),
-            ("translating", AnyView(RecordingRow(root: root, mode: .translation, style: .undecided, since: .now))),
-            ("processing", AnyView(ProcessingRow(stage: .polishing, waiting: 1, cancel: {}))),
-            ("failed", AnyView(NoticeRow(notice: .failed(.offline, entry: UUID(), transcript: "hello"), root: root))),
-            ("setup", AnyView(NoticeRow(notice: .setupNeeded(.accessibilityNotAllowed), root: root))),
-            ("learned", AnyView(NoticeRow(notice: .learned(["Vercel"]), root: root))),
+        root.settings.prefs.translationTarget = language == "en" ? .english : .chinese
+        let dictationLevels: [Float] = [
+            0.08, 0.12, 0.18, 0.25, 0.34, 0.28, 0.42, 0.56,
+            0.48, 0.36, 0.52, 0.68, 0.74, 0.62, 0.45, 0.38,
+            0.55, 0.72, 0.84, 0.78, 0.64, 0.50, 0.66, 0.80,
+            0.72, 0.58, 0.64, 0.76, 0.86, 0.74, 0.62, 0.78,
         ]
-        for (name, row) in rows {
-            try render(row.modifier(Bar()).frame(width: 420).padding(12), "voicebar-\(name)-\(language)",
-                       CGSize(width: 444, height: 80))
+        let translationLevels: [Float] = [
+            0.10, 0.16, 0.22, 0.30, 0.40, 0.52, 0.44, 0.36,
+            0.48, 0.62, 0.70, 0.58, 0.42, 0.50, 0.66, 0.78,
+            0.68, 0.54, 0.46, 0.60, 0.74, 0.82, 0.68, 0.52,
+            0.60, 0.72, 0.64, 0.56, 0.70, 0.80, 0.66, 0.58,
+        ]
+        let askLevels: [Float] = [
+            0.06, 0.14, 0.24, 0.38, 0.46, 0.34, 0.28, 0.44,
+            0.60, 0.72, 0.64, 0.48, 0.40, 0.56, 0.74, 0.82,
+            0.70, 0.52, 0.44, 0.62, 0.76, 0.68, 0.54, 0.64,
+            0.78, 0.85, 0.72, 0.58, 0.66, 0.74, 0.62, 0.70,
+        ]
+
+        let rows: [(String, AnyView, CGSize)] = [
+            (
+                "recording",
+                AnyView(
+                    RecordingRow(root: root, mode: .dictation, style: .toggle,
+                                 since: .now.addingTimeInterval(-7), levelsOverride: dictationLevels)
+                        .modifier(PillSurface(shape: .capsule, accent: Mode.dictation.accentColor))
+                ),
+                CGSize(width: 440, height: 86)
+            ),
+            (
+                "translating",
+                AnyView(
+                    RecordingRow(root: root, mode: .translation, style: .undecided,
+                                 since: .now.addingTimeInterval(-4), levelsOverride: translationLevels)
+                        .modifier(PillSurface(shape: .capsule, accent: Mode.translation.accentColor))
+                ),
+                CGSize(width: 440, height: 86)
+            ),
+            (
+                "ask-recording",
+                AnyView(
+                    RecordingRow(root: root, mode: .ask, style: .toggle,
+                                 since: .now.addingTimeInterval(-3), levelsOverride: askLevels)
+                        .modifier(PillSurface(shape: .capsule, accent: Mode.ask.accentColor))
+                ),
+                CGSize(width: 440, height: 86)
+            ),
+            (
+                "processing",
+                AnyView(
+                    ProcessingRow(stage: .polishing, waiting: 0, cancel: {})
+                        .modifier(PillSurface(shape: .capsule, accent: Stage.polishing.accentColor))
+                ),
+                CGSize(width: 440, height: 86)
+            ),
+            (
+                "processing-queued",
+                AnyView(
+                    ProcessingRow(stage: .transcribing, waiting: 1, cancel: {})
+                        .modifier(PillSurface(shape: .capsule, accent: Stage.transcribing.accentColor))
+                ),
+                CGSize(width: 440, height: 86)
+            ),
+            (
+                "failed",
+                AnyView(
+                    NoticeRow(notice: .failed(.offline, entry: UUID(), transcript: "hello"), root: root)
+                        .modifier(PillSurface(shape: .rounded, accent: Notice.failed(.offline, entry: UUID(), transcript: "hello").accentColor))
+                ),
+                CGSize(width: 440, height: 96)
+            ),
+            (
+                "setup",
+                AnyView(
+                    NoticeRow(notice: .setupNeeded(.accessibilityNotAllowed), root: root)
+                        .modifier(PillSurface(shape: .rounded, accent: Notice.setupNeeded(.accessibilityNotAllowed).accentColor))
+                ),
+                CGSize(width: 440, height: 96)
+            ),
+            (
+                "learned",
+                AnyView(
+                    NoticeRow(notice: .learned(["Vercel"]), root: root)
+                        .modifier(PillSurface(shape: .rounded, accent: Notice.learned(["Vercel"]).accentColor))
+                ),
+                CGSize(width: 440, height: 96)
+            ),
+        ]
+        for (name, row, size) in rows {
+            try render(
+                row
+                    .frame(width: size.width, alignment: .bottom)
+                    .padding(.top, 16)
+                    .padding(.bottom, 22)
+                    .environment(\.controlActiveState, .key),
+                "voicebar-\(name)-\(language)",
+                size
+            )
         }
+
         root.answers.show(question: "what's a good name for a cat",
                           answer: "**Miso** is short and warm. Other ideas:\n- Mochi\n- Pepper\n- `Luna`")
-        try render(AnswerPanelView(panel: root.answers), "answer-\(language)", CGSize(width: 504, height: 260))
+        try render(
+            AnswerPanelView(panel: root.answers).environment(\.controlActiveState, .key),
+            "answer-\(language)",
+            CGSize(width: 520, height: 280),
+            appearance: .aqua
+        )
+        try render(
+            AnswerPanelView(panel: root.answers).environment(\.controlActiveState, .key),
+            "answer-dark-\(language)",
+            CGSize(width: 520, height: 280),
+            appearance: .darkAqua
+        )
         root.answers.close()
     }
 
@@ -107,12 +207,21 @@ struct RenderTests {
         ForwardingBundle.target = Bundle(url: Self.resources.appending(path: "\(language).lproj"))
     }
 
-    private func render(_ view: some View, _ name: String, _ size: CGSize) throws {
-        let host = NSHostingView(rootView: view.frame(width: size.width, height: size.height)
+    private func render(_ view: some View, _ name: String, _ size: CGSize,
+                        appearance: NSAppearance.Name? = nil) throws {
+        let baseView = view.frame(width: size.width, height: size.height)
             .environment(\.locale, Locale(identifier: ForwardingBundle.target?.bundleURL.deletingPathExtension()
-                .lastPathComponent ?? "en")))
+                .lastPathComponent ?? "en"))
+        let host: NSHostingView<AnyView> = if let appearance {
+            NSHostingView(rootView: AnyView(baseView.environment(\.colorScheme, appearance == .darkAqua ? .dark : .light)))
+        } else {
+            NSHostingView(rootView: AnyView(baseView))
+        }
         host.frame = CGRect(origin: .zero, size: size)
         let window = NSWindow(contentRect: host.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        if let appearance {
+            window.appearance = NSAppearance(named: appearance)
+        }
         window.contentView = host
         window.layoutIfNeeded()
         RunLoop.current.run(until: .now.addingTimeInterval(0.4))
