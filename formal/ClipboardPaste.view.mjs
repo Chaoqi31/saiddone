@@ -23,6 +23,9 @@ export const state = (v) => {
   }
 
   // Ask selection probe overlapping paste window
+  if (v.askPhase === "aborted") {
+    return v.userCopied ? "Ask probe aborted (user copied)" : "Ask probe aborted by paste";
+  }
   if (v.askPhase === "polling" && !v.askSawChange) {
     return "Ask probe polling";
   }
@@ -80,13 +83,15 @@ export const step = (action, from, to) => {
     case "UserMidGraceCopy":
       return "user presses Cmd+C";
     case "AskSelectedTextStart":
-      return "Ask mode probes selection";
+      return "Ask probe flushes paste & polls";
     case "AskTargetWritesSelection":
       return "target writes selection";
     case "AskSelectedTextRestore":
       return "Ask probe restores snapshot";
     case "AskSelectedTextTimeout":
       return "Ask probe times out";
+    case "AskSelectedTextAbort":
+      return "aborted Ask probe exits cleanly";
     default:
       return action;
   }

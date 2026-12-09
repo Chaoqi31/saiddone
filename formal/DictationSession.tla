@@ -1,6 +1,6 @@
 -------------------------- MODULE DictationSession --------------------------
 (*
- * Faithful TLA+ model of SaidDone's concurrent dictation lifecycle at commit 8101046.
+ * Faithful TLA+ model of SaidDone's concurrent dictation lifecycle at commit 4df48c6.
  *
  * Covered Swift files & functions:
  * - Sources/SaidDoneCore/SessionMachine.swift:
@@ -10,18 +10,21 @@
  * - Sources/SaidDoneApp/Input/Recorder.swift:
  *     Recorder.start(_:), stop(), discard(), startMeter(_:), runMeter(_:),
  *     stopMeter(), beginTransition(for:), listen(_:keep:generation:),
- *     handleCaptureLost(for:), stopEngine()
+ *     handleCaptureLost(for:), stopEngine(clearCapture:)
  *     AudioEngineController.start(...), stop(generation:), attemptRouteRecoveryLocked(...)
  * - Sources/SaidDoneApp/Stores/HistoryStore.swift:
- *     HistoryStore.openPending(_:), enqueueAudio(_:for:), finishAudioSave(_:token:saved:),
+ *     HistoryStore.openPendingWithAudio(_:audio:), enqueueAudio(_:for:),
+ *     finishAudioSave(_:token:saved:), awaitPendingAudioSave(for:),
  *     close(_:transcript:outcome:retention:now:)
  *
  * Scope & bounds:
  * - Models one dictation recording/job attempt (sessionUsed) interleaved with at most
  *   one Settings level-meter attempt (meterUsed), matching the real actor/MainActor
  *   suspension boundaries in Swift.
- * - Excludes multi-job FIFO queueing (2+ jobs), HistoryStore.reopen/retry, and
- *   Selection capture (Ask mode).
+ * - Covers both direct finish (`dictation`/`translation`) and pre-submit suspension
+ *   (`ask` awaiting `pendingSelection`) plus detached `openPendingWithAudio` running
+ *   concurrently with `Dictation.execute` and awaited before `HistoryStore.close`.
+ * - Excludes multi-job FIFO queueing (2+ jobs) and `HistoryStore.reopen`/retry.
  *)
 
 EXTENDS TLC
@@ -167,29 +170,39 @@ BeginRecording ==
                    captureLostPending, histRow, histHasAudio, audioSave,
                    speechFinished, jobCancelled>>
 
-\* Queued Task from Dictation.begin (Dictation.swift:206-208) calls recorder.start(choice).
-\* Faithful to 8101046: NO check of `machine.recording?.id == id` before calling recorder.start!
-\* Recorder.start cancels meterTask and calls beginTransition(for: .recording).
+\* Queued Task from Dictation.begin (Dictation.swift:235-237) checks
+\* `guard !Task.isCancelled, machine.recording?.id == id else { return }` BEFORE
+\* calling recorder.start(choice). Recorder.start cancels meterTask and calls
+\* beginTransition(for: .recording).
 StartTaskCallsRecorderStart ==
     /\ startTask = "queued"
-    /\ startTask' = "awaiting"
-    /\ startSuperseded' = FALSE
-    /\ meterTask' = IF meterTask = "awaiting" THEN "done" ELSE meterTask
-    /\ recState' = "starting_rec"
-    /\ captureHasSpeech' = FALSE
+    /\ IF machineRec = "active" THEN
+           /\ startTask' = "awaiting"
+           /\ startSuperseded' = FALSE
+           /\ meterTask' = IF meterTask = "awaiting" THEN "done" ELSE meterTask
+           /\ recState' = "starting_rec"
+           /\ captureHasSpeech' = FALSE
+       ELSE
+           /\ startTask' = "done"
+           /\ UNCHANGED <<startSuperseded, meterTask, recState, captureHasSpeech>>
     /\ UNCHANGED <<machineRec, jobQueue, sessionUsed, endPhase, cancelledSet, execPhase,
                    backendMode, meterUsed, captureLostPending, histRow, histHasAudio,
                    audioSave, speechFinished, jobCancelled>>
 
 \* AudioEngineController.start returns .started -> Recorder.start sets state = .recording
-\* (Recorder.swift:100-101), then Dictation.swift:209 checks `guard machine.recording?.id == id`
-\* and returns without stopping recorder if the session already ended/discarded.
+\* (Recorder.swift:100-102), then Dictation.swift:239-245 checks
+\* `guard !Task.isCancelled, machine.recording?.id == id` and calls recorder.discard()
+\* if machine.recording == nil while recorder still holds a recording state.
 RecorderStartSucceeds ==
     /\ startTask = "awaiting"
     /\ startTask' = "done"
     /\ IF ~startSuperseded /\ recState = "starting_rec" THEN
-           /\ recState' = "recording"
-           /\ backendMode' = "recording"
+           IF machineRec = "active" THEN
+               /\ recState' = "recording"
+               /\ backendMode' = "recording"
+           ELSE
+               /\ recState' = "idle"
+               /\ backendMode' = "off"
        ELSE
            /\ UNCHANGED <<recState, backendMode>>
     /\ UNCHANGED <<machineRec, jobQueue, sessionUsed, startSuperseded,
@@ -257,9 +270,9 @@ BackendCaptureLost ==
                    captureHasSpeech, histRow, histHasAudio, audioSave,
                    speechFinished, jobCancelled>>
 
-\* Recorder.handleCaptureLost(for:) runs on MainActor (Recorder.swift:197-201):
-\* Faithful to 8101046: calls stopEngine() (setting capture = nil!) BEFORE onCaptureLost?()
-\* (which calls Dictation.raise(.finish) -> Dictation.end -> recorder.stop() -> empty samples!).
+\* Recorder.handleCaptureLost(for:) runs on MainActor (Recorder.swift:198-204):
+\* Calls stopEngine(clearCapture: false) BEFORE onCaptureLost?() so `capture` stays
+\* intact until Dictation.end calls recorder.stop(), harvesting every recorded sample.
 RecorderHandleCaptureLost ==
     /\ captureLostPending
     /\ recState = "recording"
@@ -268,14 +281,18 @@ RecorderHandleCaptureLost ==
     /\ backendMode' = "off"
     /\ captureHasSpeech' = FALSE
     /\ IF machineRec = "active" THEN
-           \* Dictation.swift:191 -> raise(.finish) -> Dictation.end reads capture?.take() == []
-           \* -> audio.isEffectivelySilent == TRUE -> raise(.jobDropped(job))
            /\ machineRec' = "none"
-           /\ jobQueue' = "dropped"
-           /\ speechFinished' = IF captureHasSpeech THEN TRUE ELSE speechFinished
+           /\ IF captureHasSpeech THEN
+                  /\ speechFinished' = TRUE
+                  /\ jobQueue' = "saving"
+                  /\ endPhase' = "opening"
+              ELSE
+                  /\ speechFinished' = speechFinished
+                  /\ jobQueue' = "dropped"
+                  /\ endPhase' = "done"
        ELSE
-           /\ UNCHANGED <<machineRec, jobQueue, speechFinished>>
-    /\ UNCHANGED <<sessionUsed, startTask, startSuperseded, endPhase, cancelledSet,
+           /\ UNCHANGED <<machineRec, jobQueue, endPhase, speechFinished>>
+    /\ UNCHANGED <<sessionUsed, startTask, startSuperseded, cancelledSet,
                    execPhase, meterTask, meterUsed, histRow, histHasAudio,
                    audioSave, jobCancelled>>
 
@@ -306,18 +323,19 @@ UserFinishRecording ==
 \* Dictation.end async save & HistoryStore (Dictation.swift:254-270, HistoryStore.swift:35-85)
 \* ---------------------------------------------------------------------------
 
-\* Dictation.end Task completes `await history.openPending(...)` (line 260) and immediately
-\* evaluates `if cancelled.remove(job) != nil` (line 262) on MainActor.
+\* Dictation.end pre-submit suspension (Ask `await pendingSelection.value`) and
+\* `submit` cancel check (Dictation.swift:294-334):
+\* Checks `cancelled.remove(job) != nil` BEFORE opening history or raising `.jobReady(job)`.
 EndOpenPendingAndCheckCancel ==
     /\ endPhase = "opening"
     /\ IF cancelledSet THEN
-           \* Cancelled before enqueueAudio: close(.failed(.cancelled)), raise(.jobDropped(job))
-           /\ histRow' = "closed"
+           \* Cancelled before submit: drop job without opening history or starting execution.
            /\ cancelledSet' = FALSE
            /\ jobQueue' = "dropped"
            /\ endPhase' = "done"
+           /\ UNCHANGED histRow
        ELSE
-           \* Not cancelled at line 262: proceed to `await history.enqueueAudio(audio, for: job)`
+           \* Not cancelled: proceed to submit / openPendingWithAudio.
            /\ histRow' = "open"
            /\ cancelledSet' = FALSE
            /\ jobQueue' = jobQueue
@@ -327,19 +345,26 @@ EndOpenPendingAndCheckCancel ==
                    captureLostPending, histHasAudio, audioSave,
                    speechFinished, jobCancelled>>
 
-\* Dictation.end Task completes `await history.enqueueAudio(audio, for: job)` (line 267)
-\* and resumes on MainActor lines 268-269: stores jobs[job] and calls raise(.jobReady(job)),
-\* which synchronously emits .runJob(job) -> starts Dictation.execute(job).
-\* Faithful to 8101046: does NOT re-check `cancelled` after the enqueueAudio suspension!
+\* Dictation.end `submit` + `perform(.runJob)` (Dictation.swift:187-201, 294-309):
+\* Re-checks `cancelled.remove(job) != nil` after any suspension and before starting
+\* `execute(job)`, so a cancelled job NEVER enters execution or leaks in `cancelled`.
 EndEnqueueAudioAndReady ==
     /\ endPhase = "enqueuing"
-    /\ audioSave' = "saving"
-    /\ endPhase' = "done"
-    /\ jobQueue' = "running"
-    /\ execPhase' = "running"
-    /\ UNCHANGED <<machineRec, sessionUsed, startTask, startSuperseded, cancelledSet,
+    /\ IF cancelledSet THEN
+           /\ cancelledSet' = FALSE
+           /\ histRow' = "closed"
+           /\ jobQueue' = "dropped"
+           /\ endPhase' = "done"
+           /\ UNCHANGED <<audioSave, execPhase>>
+       ELSE
+           /\ audioSave' = "saving"
+           /\ endPhase' = "done"
+           /\ jobQueue' = "running"
+           /\ execPhase' = "running"
+           /\ UNCHANGED <<cancelledSet, histRow>>
+    /\ UNCHANGED <<machineRec, sessionUsed, startTask, startSuperseded,
                    recState, backendMode, meterTask, meterUsed, captureHasSpeech,
-                   captureLostPending, histRow, histHasAudio,
+                   captureLostPending, histHasAudio,
                    speechFinished, jobCancelled>>
 
 \* Esc / ✕ after recording ended -> SessionMachine.cancel emits .cancelJob(head)

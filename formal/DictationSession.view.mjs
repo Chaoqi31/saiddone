@@ -82,7 +82,7 @@ export const step = (action, from, to) => {
     case "BeginRecording":
       return "press dictation shortcut";
     case "StartTaskCallsRecorderStart":
-      return "start task opens mic";
+      return from.machineRec === "active" ? "start task opens mic" : "stale start task exits";
     case "RecorderStartSucceeds":
       return "mic starts";
     case "RecorderStartFails":
@@ -94,13 +94,13 @@ export const step = (action, from, to) => {
     case "BackendCaptureLost":
       return "mic disconnects";
     case "RecorderHandleCaptureLost":
-      return from.captureHasSpeech ? "handle mic loss (wipes speech)" : "handle mic loss";
+      return from.captureHasSpeech ? "handle mic loss (preserves speech)" : "handle mic loss";
     case "UserFinishRecording":
       return from.captureHasSpeech ? "finish recording (with speech)" : "finish recording (silent)";
     case "EndOpenPendingAndCheckCancel":
       return from.cancelledSet ? "drop cancelled job" : "history row opened";
     case "EndEnqueueAudioAndReady":
-      return "audio enqueued, job ready";
+      return from.cancelledSet ? "drop cancelled job before run" : "audio enqueued, job ready";
     case "CancelQueuedOrRunningJob":
       return "press Esc to cancel job";
     case "HistoryFinishAudioSave":

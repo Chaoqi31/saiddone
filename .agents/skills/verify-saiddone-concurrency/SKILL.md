@@ -11,13 +11,13 @@ Model-check SaidDone's concurrent dictation lifecycle and clipboard paste/restor
 
 ## Sync Commit and Coverage Map
 
-- **Sync commit**: `8101046` (`optimize/v2.1-hardening`)
+- **Sync commit**: `4df48c6` (`optimize/v2.1-hardening`)
 - **Rule**: Move the sync commit forward **only** after confirming that `formal/DictationSession.tla` and `formal/ClipboardPaste.tla` faithfully match the Swift code at the new commit. If covered Swift files drifted without rechecking, run `/maintain-formal-verification-skill`.
 
 Check whether your change touches verified code:
 
 ```sh
-git diff --stat 8101046 -- \
+git diff --stat 4df48c6 -- \
   Sources/SaidDoneCore/SessionMachine.swift \
   Sources/SaidDoneApp/Dictation.swift \
   Sources/SaidDoneApp/Input/Recorder.swift \
@@ -30,19 +30,19 @@ git diff --stat 8101046 -- \
 | Swift file | Covered functions / state |
 | --- | --- |
 | `Sources/SaidDoneCore/SessionMachine.swift` | `SessionMachine.handle(_:)`, `begin(_:by:style:)`, `finish(_:as:)`, `cancel()`, `recording`, `jobs` |
-| `Sources/SaidDoneApp/Dictation.swift` | `Dictation.raise(_:)`, `perform(_:)`, `begin(_:_:)`, `end(_:_:_:)`, `execute(_:)`, `cancelled`, `running` |
-| `Sources/SaidDoneApp/Input/Recorder.swift` | `Recorder.start(_:)`, `stop()`, `discard()`, `startMeter(_:)`, `runMeter(_:)`, `stopMeter()`, `beginTransition(for:)`, `listen(_:keep:generation:)`, `handleCaptureLost(for:)`, `stopEngine()`, `AudioEngineController.start(...)`, `stop(generation:)`, `attemptRouteRecoveryLocked(...)` |
-| `Sources/SaidDoneApp/Stores/HistoryStore.swift` | `HistoryStore.openPending(_:)`, `enqueueAudio(_:for:)`, `finishAudioSave(_:token:saved:)`, `close(_:transcript:outcome:retention:now:)`, `pendingAudioSaves` |
+| `Sources/SaidDoneApp/Dictation.swift` | `Dictation.raise(_:)`, `perform(_:)`, `begin(_:_:)`, `end(_:_:_:)`, `execute(_:)`, `startRecordingTask`, `cancelled`, `running` |
+| `Sources/SaidDoneApp/Input/Recorder.swift` | `Recorder.start(_:)`, `stop()`, `discard()`, `startMeter(_:)`, `runMeter(_:)`, `stopMeter()`, `beginTransition(for:)`, `listen(_:keep:generation:)`, `handleCaptureLost(for:)`, `stopEngine(clearCapture:)`, `AudioEngineController.start(...)`, `stop(generation:)`, `attemptRouteRecoveryLocked(...)` |
+| `Sources/SaidDoneApp/Stores/HistoryStore.swift` | `HistoryStore.openPendingWithAudio(_:audio:)`, `enqueueAudio(_:for:)`, `finishAudioSave(_:token:saved:)`, `awaitPendingAudioSave(for:)`, `close(_:transcript:outcome:retention:now:)`, `reopen(_:)`, `pendingAudioSaves` |
 
 ### Model 2 — `formal/ClipboardPaste.tla` (`formal/ClipboardPaste.cfg`, `formal/ClipboardPaste.view.mjs`)
 
 | Swift file | Covered functions / state |
 | --- | --- |
-| `Sources/SaidDoneApp/Output/Inserter.swift` | `Inserter.paste(_:)`, `Inserter.selectedText()`, `pendingOriginalSnapshot`, `lastPasteChangeCount`, `restoreGeneration`, `restoreTask`, `PasteboardSnapshot.init(_:maxTypeBytes:maxTotalBytes:)`, `PasteboardSnapshot.restore(to:ifChangeCountEquals:)`, `PromisedPasteText.pasteboard(_:item:provideDataForType:)`, `ReadReceipt.markDelivered()`, `ReadReceipt.wait(timeout:)` |
+| `Sources/SaidDoneApp/Output/Inserter.swift` | `Inserter.paste(_:)`, `Inserter.copy(_:)`, `Inserter.flushPendingRestore()`, `Inserter.selectedText()`, `Inserter.containsProtectedMarker(_:)`, `pendingOriginalSnapshot`, `lastPasteChangeCount`, `restoreGeneration`, `internalWriteGeneration`, `selectionProbeGeneration`, `activeSelectionRestore`, `restoreTask`, `PasteboardSnapshot.init(_:maxTypeBytes:maxTotalBytes:)`, `PasteboardSnapshot.restore(to:ifChangeCountEquals:)`, `PromisedPasteText.pasteboard(_:item:provideDataForType:)`, `ReadReceipt.markDelivered()`, `ReadReceipt.wait(timeout:)` |
 
 ## Properties Checked (Plain English)
 
-### `DictationSession` (155 states at `8101046`)
+### `DictationSession` (116 states at `4df48c6`, 0 broken invariants)
 
 - **`NoLostFinishedSpeech`**: Finished non-silent speech that the user did not cancel is never dropped without a durable History entry and saved audio. *Harm if broken*: the user speaks a full dictation and loses every word with a spurious "nothing heard" notice.
 - **`SingleActiveRecorderMode`**: `Recorder` and `AudioEngineController` stay in one mode coherent with `SessionMachine` — never live-recording without an active session, never preempted by the Settings level meter once recording owns the mic, and never mismatched between `Recorder.state` and audio backend mode. *Harm if broken*: zombie open microphone after cancel/end (orange mic indicator stuck on, Bluetooth HFP stuck, meter blocked) or Settings meter killing an active recording.
@@ -50,7 +50,7 @@ git diff --stat 8101046 -- \
 - **`CancelledJobNeverStarts`**: A job cancelled by the user while saving must not subsequently enter `Dictation.execute(_:)`. *Harm if broken*: a cancelled dictation still transcribes, calls the LLM, and pastes text into the user's app.
 - **`NoDeadlock`**: Every reachable active state can progress cleanly to a settled idle state. *Harm if broken*: stuck spinner or permanently blocked recording/processing queue.
 
-### `ClipboardPaste` (114 states at `8101046`)
+### `ClipboardPaste` (41 states at `4df48c6`, 0 broken invariants)
 
 - **`NeverClobberUserMidGraceCopy`**: Once the user presses `⌘C` during a paste wait/grace window, `Inserter` never restores stale pre-copy data over it, and once restore/probe activity settles the user's new copy stays on the clipboard. *Harm if broken*: user copies a link or password right after dictating and SaidDone silently wipes it.
 - **`BackToBackRestoresPreBurstOriginal`**: After a single paste or rapid back-to-back paste burst with no external user `⌘C`, settling restores the pre-burst original clipboard instead of leaving SaidDone's transient dictation text behind. *Harm if broken*: rapid dictations overwrite the user's clipboard with earlier dictated text.
@@ -82,24 +82,20 @@ done
 
 Raw TLC stops on the first broken invariant per spec; run `/statechart` to enumerate all broken rules, shortest plain-English paths, and Mermaid diagrams.
 
-## Baseline Findings at Sync Commit `8101046`
+## Verification Status at Sync Commit `4df48c6`
 
-These are **real bugs in SaidDone's Swift code at `8101046`**, not modeling artifacts. Do not weaken invariants to silence them; fix the Swift code and update the model only when the code changes.
+All 6 concurrency bugs discovered at `8101046` have been fixed in `4df48c6` with behavior replay tests in `Tests/SaidDoneAppTests/ConcurrencyRegressionTests.swift`, and **both models pass TLC with exit 0 and 0 broken invariants** (without weakening any invariant):
 
-1. **`DictationSession` — `SingleActiveRecorderMode` breaks (3 steps)** (`Sources/SaidDoneApp/Dictation.swift:206-209`):
-   `Dictation.begin` spawns an unstructured `Task { try await recorder.start(choice) }` without checking `machine.recording?.id == id` before calling `recorder.start`. If the user discards (`Esc`) or ends the recording before that `Task` starts executing on `@MainActor`, `recorder.discard()` bumps generation from `0 -> 1`, and then the stale `Task` runs `recorder.start`, bumps generation `1 -> 2`, opens the live microphone (`state = .recording`), hits `guard machine.recording?.id == id else { return }` at line 209, and returns without stopping the recorder — leaving a zombie live mic while `machine.recording == nil`.
-2. **`DictationSession` — `NoLostFinishedSpeech` breaks (6 steps)** (`Sources/SaidDoneApp/Input/Recorder.swift:197-201` + `Sources/SaidDoneApp/Dictation.swift:191,242`):
-   When a microphone disconnects mid-recording and route recovery fails, `Recorder.handleCaptureLost(for:)` calls `stopEngine()` (which sets `capture = nil` at line 207) **before** calling `onCaptureLost?()` (`Dictation.raise(.finish)`). `Dictation.end` then calls `recorder.stop()`, reads `capture?.take() ?? []`, sees `isEffectivelySilent == true`, drops the job, and shows `.nothingHeard` — deterministically losing 100% of captured speech.
-3. **`DictationSession` — `CancelledJobNeverStarts` breaks (8 steps)** (`Sources/SaidDoneApp/Dictation.swift:262-269`):
-   `Dictation.end`'s async `Task` checks `if cancelled.remove(job) != nil` at line 262 **before** `await history.enqueueAudio(audio, for: job)` at line 267, and never checks `cancelled` again after that actor-hop suspension. Pressing `Esc` while suspended at line 267 inserts `job` into `cancelled` (`perform(.cancelJob)`), yet line 269 still calls `raise(.jobReady(job))`, executing the cancelled job to completion and leaking `job` in `cancelled`.
-4. **`ClipboardPaste` — `BackToBackRestoresPreBurstOriginal` breaks (4 steps)** (`Sources/SaidDoneApp/Output/Inserter.swift:57-95,119-128`):
-   If Ask mode triggers `Inserter.selectedText()` (AX fallback `⌘C`) during `Inserter.paste`'s restore window, `selectedText()` snapshots the current pasteboard (SaidDone's transient `PromisedPasteText`, triggering `ReadReceipt.markDelivered()` and starting the 180ms grace timer!) instead of preserving `pendingOriginalSnapshot`, then polls `pasteboard.changeCount != before` for 300ms (`15 * 20ms`). Because `180ms < 300ms`, when nothing is selected, `paste`'s restore task fires mid-poll and restores the original clipboard (`changeCount` increments), which `selectedText()` mistakes for its own `⌘C` — reading the user's original clipboard (including a concealed password!) as the Ask selection and restoring SaidDone's transient paste back over it. Even when the target app does answer `⌘C`, `selectedText()` restores the transient paste (`changeCount` changes), causing `paste`'s restore task to skip restoring `pendingOriginalSnapshot`.
-5. **`ClipboardPaste` — `NeverClobberUserMidGraceCopy` breaks (5 steps)** (`Sources/SaidDoneApp/Output/Inserter.swift:122-128`):
-   While `Inserter.selectedText()` is polling `pasteboard.changeCount == before`, an external user `⌘C` increments `changeCount`; `selectedText()` wakes, treats that foreign `changeCount` as `copiedChangeCount`, and calls `saved.restore(to: pasteboard, ifChangeCountEquals: copiedChangeCount)`, clobbering the user's fresh `⌘C` copy with its stale snapshot.
+1. **Fixed (`DictationSession` — `SingleActiveRecorderMode`)**: `Dictation.begin` now tracks `startRecordingTask` (cancelled on discard/end), guards `!Task.isCancelled && machine.recording?.id == id` **before** calling `recorder.start(choice)`, and discards any stale recording state if `machine.recording == nil` after `await recorder.start(choice)` returns.
+2. **Fixed (`DictationSession` — `NoLostFinishedSpeech`)**: `Recorder.handleCaptureLost(for:)` now calls `stopEngine(clearCapture: false)` so `capture` stays intact until `Dictation.end()` calls `recorder.stop()` and harvests every recorded sample (still cleared on `stop()`, `discard()`, or next `start()`).
+3. **Fixed (`DictationSession` — `CancelledJobNeverStarts`)**: `Dictation.end`, `perform(.runJob)`, and `execute` re-check `cancelled.remove(job) != nil` (and `Task.isCancelled`) before `raise(.jobReady(job))`, before starting `execute`, after `vault.loaded()`, and before `deliver(...)`, preventing cancelled jobs from executing or leaking in `cancelled`.
+4. **Fixed (`ClipboardPaste` — `BackToBackRestoresPreBurstOriginal`)**: `Inserter.selectedText()` now calls `flushPendingRestore()` before snapshotting the pasteboard (restoring `pendingOriginalSnapshot` immediately if unchanged and cancelling `restoreTask`), and `Inserter.paste(_:)` inherits `activeSelectionRestore.snapshot` while bumping `internalWriteGeneration` to abort any overlapping `selectedText()` poll.
+5. **Fixed (`ClipboardPaste` — `NeverClobberUserMidGraceCopy`)**: Flushing pending paste restores before Ask polling, aborting `selectedText()` on `internalWriteGeneration` changes, and skipping `ConcealedType` / `TransientType` / `AutoGeneratedType` items in `selectedText()` prevent stale snapshots from overwriting a user's `⌘C` or leaking password-manager entries.
+6. **Fixed (`HistoryStore` — `close` / `reopen` race)**: `HistoryStore.awaitPendingAudioSave(for:)` keeps `pendingAudioSaves[id]` in the map throughout `await pending.task.value` so concurrent `close` and `reopen` callers await the same in-flight audio save rather than failing with `.retryUnavailable`, and `Dictation.execute` surfaces `.failed` Retry notices only after `history.close` completes.
 
-**Baseline passing rules at `8101046`**:
-- `DictationSession`: `TypeOK`, `CloseWaitsForAudioOrCancelled`, `NoDeadlock` (proven able to fail by dropping `pendingAudioSaves` await in `HistoryStore.close` and dropping `!ownsRecording` in `Recorder.startMeter`).
-- `ClipboardPaste`: `TypeOK`, `ConcealedItemStaysConcealed`, `NoDeadlock` (and all 4 invariants pass when `selectedText()` overlap is removed; proven able to fail by dropping the `changeCount == ours` check in restore, unconditionally overwriting `pendingOriginalSnapshot` on back-to-back paste, or stripping `ConcealedType` in `PasteboardSnapshot.init`).
+**Passing rules at `4df48c6` (verified via `/statechart` + mutation-catch proofs)**:
+- `DictationSession` (116 states, 279 steps): `TypeOK`, `NoLostFinishedSpeech`, `SingleActiveRecorderMode`, `CloseWaitsForAudioOrCancelled`, `CancelledJobNeverStarts`, `NoDeadlock` — **0 broken invariants**.
+- `ClipboardPaste` (41 states, 88 steps): `TypeOK`, `NeverClobberUserMidGraceCopy`, `BackToBackRestoresPreBurstOriginal`, `ConcealedItemStaysConcealed`, `NoDeadlock` — **0 broken invariants**.
 
 ## Telling a Real Bug from a Modeling Error
 
@@ -121,5 +117,5 @@ Whenever TLC reports a counterexample:
 
 ## Scope, Bounds, and Exclusions
 
-- **`DictationSession` bounds**: 1 recording/job attempt (`sessionUsed`) interleaved with at most 1 Settings level-meter attempt (`meterUsed`). **Not covered**: multi-job FIFO queueing of 2+ simultaneous jobs (`SessionMachine.jobs.count >= 2`), `HistoryStore.reopen` / Retry racing with `HistoryStore.close` (note: an additional unmodeled actor-reentrancy risk exists in `HistoryStore.swift:74-76,91-94` where `close` pops `pendingAudioSaves[id]` before `await pending.task.value`), `CorrectionWatcher`, and `MuteToken` timing.
+- **`DictationSession` bounds**: 1 recording/job attempt (`sessionUsed`) interleaved with at most 1 Settings level-meter attempt (`meterUsed`). **Not covered**: multi-job FIFO queueing of 2+ simultaneous jobs (`SessionMachine.jobs.count >= 2`), `HistoryStore.reopen` / Retry racing with `HistoryStore.close` (covered by `ConcurrencyRegressionTests.concurrentCloseAndReopenWaitForSameInFlightAudioSave`), `CorrectionWatcher`, and `MuteToken` timing.
 - **`ClipboardPaste` bounds**: At most 2 `paste` calls (rapid burst), 1 external user `⌘C` copy, and 1 Ask-mode `selectedText()` fallback `⌘C`; initial clipboard holds a concealed item (`ConcealedType = TRUE`). Uses exact bisimilar booleans (`ccMatchesPaste`, `ccMatchesAsk`) for strictly monotonic `NSPasteboard.changeCount`. **Not covered**: `Inserter.copy(_:)` non-editable fallback path, multi-item pasteboards where item 0 is non-concealed and item 1 is concealed, or `PasteboardSnapshot` byte-limit truncation (`maxTypeBytes` / `maxTotalBytes`).
