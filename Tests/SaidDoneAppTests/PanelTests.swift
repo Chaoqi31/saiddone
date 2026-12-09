@@ -39,5 +39,29 @@ struct PanelTests {
         #expect(after.height == 120)
         #expect(abs(after.minY - before.minY) < 1, "bottom moved from \(before.minY) to \(after.minY)")
         #expect(abs(after.midX - expectedMidX) <= 1.5, "grew off-center: midX=\(after.midX), expected=\(expectedMidX)")
+        panel.orderOut(nil)
+    }
+
+    @Test func presentImmediatelyAfterDismissCancelsPendingOrderOut() async throws {
+        _ = NSApplication.shared
+        let height = Height()
+        let panel = FloatingPanel(Bar(height: height))
+        panel.present(at: .bottom)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(panel.isVisible)
+        #expect(panel.alphaValue >= 0.99)
+
+        // Dismiss starts the 0.14s fade-out; re-presenting right away must invalidate that generation
+        // so the delayed completion handler never orders the panel out behind our back.
+        panel.dismiss()
+        panel.present(at: .bottom)
+        try await Task.sleep(for: .milliseconds(350))
+        #expect(panel.isVisible)
+        #expect(panel.alphaValue >= 0.99)
+
+        // And an uncancelled dismiss completes cleanly.
+        panel.dismiss()
+        try await Task.sleep(for: .milliseconds(350))
+        #expect(!panel.isVisible)
     }
 }

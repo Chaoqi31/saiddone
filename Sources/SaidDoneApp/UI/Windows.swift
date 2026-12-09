@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import SaidDoneCore
 import SwiftUI
 
@@ -32,10 +33,10 @@ final class Windows: NSObject, NSMenuDelegate {
                 item.button?.contentTintColor = icon.tint
             }
         Observe.track { self.root.dictation.phase != .idle || self.root.dictation.notice != nil } apply: { visible in
-            if visible { self.voiceBar.present(at: .bottom) } else { self.voiceBar.orderOut(nil) }
+            if visible { self.voiceBar.present(at: .bottom) } else { self.voiceBar.dismiss() }
         }
         Observe.track { self.root.answers.isVisible } apply: { visible in
-            if visible { self.answerPanel.present(at: .center) } else { self.answerPanel.orderOut(nil) }
+            if visible { self.answerPanel.present(at: .center) } else { self.answerPanel.dismiss() }
         }
     }
 
@@ -206,9 +207,14 @@ private final class ClosureMenuItem: NSMenuItem {
 final class FloatingPanel: NSPanel {
     enum Placement { case bottom, center }
 
+    private static let enterDuration: TimeInterval = 0.18
+    private static let exitDuration: TimeInterval = 0.14
+
     private var placement: Placement?
     private var targetArea: NSRect?
     private var needsInitialCenter = false
+    private var visibilityGeneration: UInt64 = 0
+    private var isDismissing = false
 
     init<Content: View>(_ content: Content) {
         super.init(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: true)
@@ -218,7 +224,7 @@ final class FloatingPanel: NSPanel {
         hidesOnDeactivate = false
         backgroundColor = .clear
         isOpaque = false
-        hasShadow = true
+        hasShadow = false
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         // Never key, so controls would draw as inactive: keep them looking live.
         let controller = NSHostingController(rootView: content.environment(\.controlActiveState, .key))
@@ -248,6 +254,11 @@ final class FloatingPanel: NSPanel {
     }
 
     func present(at placement: Placement) {
+        visibilityGeneration &+= 1
+        let wasVisible = isVisible
+        let wasDismissing = isDismissing
+        isDismissing = false
+
         let mouse = NSEvent.mouseLocation
         guard let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) ?? NSScreen.main
         else { return }
@@ -255,7 +266,7 @@ final class FloatingPanel: NSPanel {
         self.placement = placement
         targetArea = area
 
-        if !isVisible {
+        if !wasVisible {
             contentViewController?.view.layoutSubtreeIfNeeded()
             let fitted = contentViewController?.view.fittingSize ?? .zero
             let size: NSSize = if fitted.width > 0, fitted.height > 0 {
@@ -274,7 +285,72 @@ final class FloatingPanel: NSPanel {
         } else if self.screen != screen, frame.width > 0, frame.height > 0 {
             super.setFrame(NSRect(origin: Self.origin(for: frame.size, placement: placement, in: area), size: frame.size), display: false)
         }
-        orderFrontRegardless()
+
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if !wasVisible {
+            if reduceMotion {
+                alphaValue = 1
+                orderFrontRegardless()
+            } else {
+                alphaValue = 0
+                orderFrontRegardless()
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = Self.enterDuration
+                    context.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1, 0.3, 1)
+                    context.allowsImplicitAnimation = true
+                    self.animator().alphaValue = 1
+                }
+            }
+        } else if wasDismissing || alphaValue < 0.999 {
+            orderFrontRegardless()
+            if reduceMotion {
+                alphaValue = 1
+            } else {
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = Self.enterDuration
+                    context.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1, 0.3, 1)
+                    context.allowsImplicitAnimation = true
+                    self.animator().alphaValue = 1
+                }
+            }
+        } else {
+            orderFrontRegardless()
+        }
+    }
+
+    func dismiss() {
+        visibilityGeneration &+= 1
+        let generation = visibilityGeneration
+        guard isVisible else {
+            isDismissing = false
+            orderOut(nil)
+            return
+        }
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            isDismissing = false
+            orderOut(nil)
+            alphaValue = 1
+            return
+        }
+        isDismissing = true
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = Self.exitDuration
+            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            context.allowsImplicitAnimation = true
+            self.animator().alphaValue = 0
+        } completionHandler: { [weak self] in
+            let complete: @MainActor @Sendable () -> Void = {
+                guard let self, self.visibilityGeneration == generation else { return }
+                self.isDismissing = false
+                self.orderOut(nil)
+                self.alphaValue = 1
+            }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated(complete)
+            } else {
+                Task { @MainActor in complete() }
+            }
+        }
     }
 
     static func origin(for size: NSSize, placement: Placement, in area: NSRect) -> NSPoint {
