@@ -180,4 +180,76 @@ struct LexiconTests {
         #expect(Lexicon.corrections(inserted: "因为天气不好", edited: "以为天气不好").isEmpty)
         #expect(Lexicon.corrections(inserted: "我用非舒发消息给章卫", edited: "我用飞书发消息给张伟").isEmpty)
     }
+
+    @Test func cachedMatcherInvalidatesOnMutationAndMatchesReferenceRegex() throws {
+        var lex = lexicon([
+            ("VS Code", ["vs code"]),
+            ("Vercel", ["vs", "verso"]),
+            ("GitHub", ["get hub"]),
+            ("Objective-C", ["objc++"]),
+            ("飞书", ["非舒"]),
+            ("JSON", []),
+        ])
+        let inputs = [
+            "open vs code and vs codeX and vs, verso on get hub with objc++ and 非舒 in json",
+            "GitHub JSON Vercel already clean",
+            "vs codevs code myobjc++ code",
+            "非舒非舒VS CODE",
+            "",
+        ]
+        for input in inputs {
+            let expected = referenceRegexCorrect(lex, input)
+            #expect(lex.correct(input) == expected)
+            #expect(lex.correct(input) == expected) // cached second hit
+        }
+
+        // Mutate lexicon in place: cache must immediately reflect new rules.
+        lex.add("SaidDone", misheard: ["said done"], at: t0.addingTimeInterval(5))
+        #expect(lex.correct("try said done on vs code") == "try SaidDone on VS Code")
+        #expect(lex.recognitionHints().first == "SaidDone")
+
+        // Non-ASCII cased Unicode falls back cleanly to regex strategy.
+        let accented = lexicon([("Café", ["café"])])
+        #expect(accented.correct("visit CAFÉ today") == "visit Café today")
+    }
+
+    private func referenceRegexCorrect(_ lex: Lexicon, _ text: String) -> String {
+        var replacements: [String: String] = [:]
+        var literals: [String] = []
+        for term in lex.terms {
+            var sources = term.origin == .manual ? term.misheard : []
+            if term.fixesCasing { sources.append(term.text) }
+            for source in sources {
+                let key = source.lowercased()
+                if replacements[key] == nil {
+                    replacements[key] = term.text
+                    literals.append(source)
+                }
+            }
+        }
+        guard !literals.isEmpty else { return text }
+        literals.sort { $0.count > $1.count }
+        func bounded(_ literal: String) -> String {
+            func isWord(_ c: Character?) -> Bool {
+                guard let c, c.isASCII else { return false }
+                return c.isLetter || c.isNumber || c == "_"
+            }
+            return (isWord(literal.first) ? "(?<![A-Za-z0-9_])" : "")
+                + NSRegularExpression.escapedPattern(for: literal)
+                + (isWord(literal.last) ? "(?![A-Za-z0-9_])" : "")
+        }
+        let pattern = "(?:" + literals.map(bounded).joined(separator: "|") + ")"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return text }
+        let source = text as NSString
+        var result = ""
+        var cursor = 0
+        for match in regex.matches(in: text, range: NSRange(location: 0, length: source.length)) {
+            let matched = source.substring(with: match.range)
+            guard let replacement = replacements[matched.lowercased()] else { continue }
+            result += source.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
+            result += replacement
+            cursor = NSMaxRange(match.range)
+        }
+        return result + source.substring(from: cursor)
+    }
 }

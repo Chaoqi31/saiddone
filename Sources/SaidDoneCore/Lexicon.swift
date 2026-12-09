@@ -33,11 +33,20 @@ public struct Term: Codable, Identifiable, Hashable, Sendable {
     /// Case is part of the spelling only for mixed-case or long all-caps terms ("iPhone", "GitHub", "JSON").
     /// "Apple" or "US" would wrongly capitalize ordinary words, so those are left to the AI step.
     var fixesCasing: Bool {
-        let letters = text.filter(\.isLetter)
-        guard letters.contains(where: \.isUppercase), letters.dropFirst().contains(where: \.isUppercase) else {
-            return false
+        var hasUpper = false
+        var hasUpperAfterFirst = false
+        var hasLower = false
+        var letterCount = 0
+        for ch in text where ch.isLetter {
+            letterCount += 1
+            if ch.isUppercase {
+                hasUpper = true
+                if letterCount > 1 { hasUpperAfterFirst = true }
+            } else if ch.isLowercase {
+                hasLower = true
+            }
         }
-        return letters.contains(where: \.isLowercase) || letters.count >= 3
+        return hasUpper && hasUpperAfterFirst && (hasLower || letterCount >= 3)
     }
 }
 
@@ -63,44 +72,24 @@ public struct Lexicon: Codable, Equatable, Sendable {
     /// replacement is never itself replaced. ASCII matches whole words only; CJK has no word boundaries and matches
     /// anywhere. The longest variant wins where two overlap.
     public func correct(_ text: String) -> String {
-        var replacements: [String: String] = [:]
-        var literals: [String] = []
-        for term in terms {
-            var sources = term.origin == .manual ? term.misheard : []
-            if term.fixesCasing { sources.append(term.text) }
-            for source in sources {
-                let key = source.lowercased()
-                if replacements[key] == nil {
-                    replacements[key] = term.text
-                    literals.append(source)
-                }
-            }
-        }
-        guard !literals.isEmpty else { return text }
-        literals.sort { $0.count > $1.count }
-        let pattern = "(?:" + literals.map(Self.bounded).joined(separator: "|") + ")"
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return text }
-
-        let source = text as NSString
-        var result = ""
-        result.reserveCapacity(text.utf8.count)
-        var cursor = 0
-        for match in regex.matches(in: text, range: NSRange(location: 0, length: source.length)) {
-            let matched = source.substring(with: match.range)
-            guard let replacement = replacements[matched.lowercased()] else { continue }
-            result += source.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
-            result += replacement
-            cursor = NSMaxRange(match.range)
-        }
-        return result + source.substring(from: cursor)
+        guard !terms.isEmpty, !text.isEmpty else { return text }
+        return LexiconCache.shared.compiled(for: terms).correct(text)
     }
 
     /// Words the speech engine should expect. Bounded: a long Whisper prompt makes it invent vocabulary on
     /// near-silence.
-    public func recognitionHints(limit: Int = 40) -> [String] { Array(ranked.prefix(limit).map(\.text)) }
+    public func recognitionHints(limit: Int = 40) -> [String] {
+        guard !terms.isEmpty, limit > 0 else { return [] }
+        let ranked = LexiconCache.shared.compiled(for: terms).rankedTexts
+        return ranked.count <= limit ? ranked : Array(ranked.prefix(limit))
+    }
 
     /// Canonical spellings for the AI prompt.
-    public func promptTerms(limit: Int = 150) -> [String] { Array(ranked.prefix(limit).map(\.text)) }
+    public func promptTerms(limit: Int = 150) -> [String] {
+        guard !terms.isEmpty, limit > 0 else { return [] }
+        let ranked = LexiconCache.shared.compiled(for: terms).rankedTexts
+        return ranked.count <= limit ? ranked : Array(ranked.prefix(limit))
+    }
 
     /// Adds a manual term, or merges into the term with the same spelling (which then becomes manual).
     @discardableResult
@@ -202,13 +191,6 @@ public struct Lexicon: Codable, Equatable, Sendable {
     }
 
     // MARK: - Private
-
-    /// Manual terms first, newest first.
-    private var ranked: [Term] {
-        terms.sorted { a, b in
-            a.origin != b.origin ? a.origin == .manual : a.added > b.added
-        }
-    }
 
     private func index(of text: String) -> Int? {
         let key = text.lowercased()
@@ -332,7 +314,7 @@ public struct Lexicon: Codable, Equatable, Sendable {
 
     /// Constrains a side to a word boundary only when that edge is an ASCII word character, so "c++" still
     /// matches and CJK matches as a substring.
-    private static func bounded(_ literal: String) -> String {
+    fileprivate static func bounded(_ literal: String) -> String {
         func isWordCharacter(_ c: Character?) -> Bool {
             guard let c, c.isASCII else { return false }
             return c.isLetter || c.isNumber || c == "_"
@@ -340,5 +322,328 @@ public struct Lexicon: Codable, Equatable, Sendable {
         let lead = isWordCharacter(literal.first) ? "(?<![A-Za-z0-9_])" : ""
         let trail = isWordCharacter(literal.last) ? "(?![A-Za-z0-9_])" : ""
         return lead + NSRegularExpression.escapedPattern(for: literal) + trail
+    }
+}
+
+// MARK: - Compiled Lexicon Cache & Single-Pass UTF-8 Trie Matcher
+
+private final class LexiconCache: @unchecked Sendable {
+    static let shared = LexiconCache()
+
+    private struct Entry {
+        let terms: [Term]
+        let baseAddress: UnsafePointer<Term>?
+        let compiled: CompiledLexicon
+    }
+
+    private let lock = NSLock()
+    private var entries: [Entry] = []
+    private let maxEntries = 8
+
+    func compiled(for terms: [Term]) -> CompiledLexicon {
+        let ptr = terms.withUnsafeBufferPointer(\.baseAddress)
+        let count = terms.count
+
+        lock.lock()
+        // Fast O(1) pointer-identity check: entries retain their [Term] buffer, so any mutation to a caller's
+        // copy triggers CoW and changes its baseAddress.
+        for i in 0..<entries.count {
+            let entry = entries[i]
+            if entry.terms.count == count && entry.baseAddress == ptr && ptr != nil {
+                let result = entry.compiled
+                if i > 0 {
+                    entries.remove(at: i)
+                    entries.insert(entry, at: 0)
+                }
+                lock.unlock()
+                return result
+            }
+        }
+        // Fallback value-equality check (e.g. freshly decoded identical Lexicon).
+        for i in 0..<entries.count {
+            let entry = entries[i]
+            if entry.terms.count == count && entry.terms == terms {
+                let result = entry.compiled
+                if i > 0 {
+                    entries.remove(at: i)
+                    entries.insert(entry, at: 0)
+                }
+                lock.unlock()
+                return result
+            }
+        }
+        lock.unlock()
+
+        let compiled = CompiledLexicon(terms: terms)
+
+        lock.lock()
+        // Re-check in case another thread compiled the same terms concurrently.
+        for entry in entries where entry.terms.count == count && (entry.baseAddress == ptr || entry.terms == terms) {
+            let result = entry.compiled
+            lock.unlock()
+            return result
+        }
+        entries.insert(Entry(terms: terms, baseAddress: ptr, compiled: compiled), at: 0)
+        if entries.count > maxEntries {
+            entries.removeLast()
+        }
+        lock.unlock()
+        return compiled
+    }
+}
+
+private final class CompiledLexicon: Sendable {
+    let rankedTexts: [String]
+    private let strategy: Strategy
+
+    private enum Strategy: Sendable {
+        case empty
+        case utf8Trie(UTF8TrieMatcher)
+        case regex(NSRegularExpression, [String: String])
+    }
+
+    init(terms: [Term]) {
+        self.rankedTexts = terms.sorted { a, b in
+            a.origin != b.origin ? a.origin == .manual : a.added > b.added
+        }.map(\.text)
+
+        var replacements: [String: String] = [:]
+        var literals: [String] = []
+        for term in terms {
+            var sources = term.origin == .manual ? term.misheard : []
+            if term.fixesCasing { sources.append(term.text) }
+            for source in sources where !source.isEmpty {
+                let key = source.lowercased()
+                if replacements[key] == nil {
+                    replacements[key] = term.text
+                    literals.append(source)
+                }
+            }
+        }
+        guard !literals.isEmpty else {
+            self.strategy = .empty
+            return
+        }
+
+        if literals.allSatisfy(Self.isUTF8CaseFoldInvariant) {
+            var rules: [(literal: String, replacement: String)] = []
+            rules.reserveCapacity(literals.count)
+            for literal in literals {
+                if let replacement = replacements[literal.lowercased()] {
+                    rules.append((literal, replacement))
+                }
+            }
+            self.strategy = .utf8Trie(UTF8TrieMatcher(rules: rules))
+        } else {
+            literals.sort { $0.count > $1.count }
+            let pattern = "(?:" + literals.map(Lexicon.bounded).joined(separator: "|") + ")"
+            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+                self.strategy = .regex(regex, replacements)
+            } else {
+                self.strategy = .empty
+            }
+        }
+    }
+
+    func correct(_ text: String) -> String {
+        switch strategy {
+        case .empty:
+            return text
+        case let .utf8Trie(trie):
+            return trie.correct(text)
+        case let .regex(regex, replacements):
+            let source = text as NSString
+            let matches = regex.matches(in: text, range: NSRange(location: 0, length: source.length))
+            guard !matches.isEmpty else { return text }
+            var result = ""
+            result.reserveCapacity(text.utf8.count)
+            var cursor = 0
+            for match in matches {
+                let matched = source.substring(with: match.range)
+                guard let replacement = replacements[matched.lowercased()] else { continue }
+                result += source.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
+                result += replacement
+                cursor = NSMaxRange(match.range)
+            }
+            return result + source.substring(from: cursor)
+        }
+    }
+
+    /// True when every character in `s` has 1:1 UTF-8 ASCII case folding or is caseless Unicode (CJK, digits, symbols),
+    /// and its boundary edges are plain single-scalar ASCII or non-ASCII.
+    private static func isUTF8CaseFoldInvariant(_ s: String) -> Bool {
+        for scalar in s.unicodeScalars {
+            if scalar.isASCII { continue }
+            let str = String(scalar)
+            if str.lowercased() != str || str.uppercased() != str {
+                return false
+            }
+        }
+        // Reject rare ASCII-base + combining mark sequences at edges so boundary rules stay exact.
+        if let first = s.first, first.unicodeScalars.count > 1, first.unicodeScalars.first?.isASCII == true {
+            return false
+        }
+        if let last = s.last, last.unicodeScalars.count > 1, last.unicodeScalars.first?.isASCII == true {
+            return false
+        }
+        return true
+    }
+}
+
+/// Single-pass UTF-8 prefix trie with 256-entry root dispatch table and ASCII word-boundary guards.
+private final class UTF8TrieMatcher: Sendable {
+    private struct Node: Sendable {
+        var edges: [(byte: UInt8, next: Int)] = []
+        var replacementUTF8: [UInt8]?
+        var requiresLead = false
+        var requiresTrail = false
+    }
+
+    private let rootTable: [Int]
+    private let nodes: [Node]
+
+    init(rules: [(literal: String, replacement: String)]) {
+        var root = [Int](repeating: 0, count: 256)
+        var nodes: [Node] = [Node()] // index 0 is virtual root
+        nodes.reserveCapacity(rules.count * 6)
+
+        for (literal, replacement) in rules {
+            let utf8 = Array(literal.utf8)
+            guard !utf8.isEmpty else { continue }
+            let requiresLead = Self.isASCIIWordByte(utf8[0])
+            let requiresTrail = Self.isASCIIWordByte(utf8[utf8.count - 1])
+
+            let firstByte = Self.asciiLower(utf8[0])
+            var current = root[Int(firstByte)]
+            if current == 0 {
+                current = nodes.count
+                nodes.append(Node())
+                root[Int(firstByte)] = current
+            }
+
+            var idx = 1
+            while idx < utf8.count {
+                let b = Self.asciiLower(utf8[idx])
+                var found = 0
+                for edge in nodes[current].edges where edge.byte == b {
+                    found = edge.next
+                    break
+                }
+                if found == 0 {
+                    found = nodes.count
+                    nodes.append(Node())
+                    nodes[current].edges.append((b, found))
+                }
+                current = found
+                idx += 1
+            }
+
+            if nodes[current].replacementUTF8 == nil {
+                nodes[current].replacementUTF8 = Array(replacement.utf8)
+                nodes[current].requiresLead = requiresLead
+                nodes[current].requiresTrail = requiresTrail
+            }
+        }
+
+        self.rootTable = root
+        self.nodes = nodes
+    }
+
+    func correct(_ text: String) -> String {
+        var str = text
+        return str.withUTF8 { buf in
+            let n = buf.count
+            guard n > 0 else { return text }
+
+            var out: [UInt8] = []
+            var copiedUntil = 0
+            var i = 0
+
+            while i < n {
+                let b0 = Self.asciiLower(buf[i])
+                let firstNode = rootTable[Int(b0)]
+                if firstNode == 0 {
+                    i += 1
+                    continue
+                }
+
+                // If first byte is an ASCII word byte, all literals in this subtree require a leading word boundary.
+                let prevIsWord = i > 0 && Self.isASCIIWordByte(buf[i - 1])
+                if prevIsWord && Self.isASCIIWordByte(b0) {
+                    i += 1
+                    continue
+                }
+
+                var nodeIdx = firstNode
+                var j = i + 1
+                var bestEnd = 0
+                var bestReplacement: [UInt8]?
+
+                while true {
+                    let node = nodes[nodeIdx]
+                    if let rep = node.replacementUTF8 {
+                        let leadOK = !node.requiresLead || !prevIsWord
+                        let trailOK = !node.requiresTrail || j == n || !Self.isASCIIWordByte(buf[j])
+                        if leadOK && trailOK {
+                            bestEnd = j
+                            bestReplacement = rep
+                        }
+                    }
+                    guard j < n else { break }
+                    let nextByte = Self.asciiLower(buf[j])
+                    var nextNode = 0
+                    for edge in node.edges where edge.byte == nextByte {
+                        nextNode = edge.next
+                        break
+                    }
+                    if nextNode == 0 { break }
+                    nodeIdx = nextNode
+                    j += 1
+                }
+
+                if let rep = bestReplacement {
+                    // Skip copying if the slice already equals replacement byte-for-byte.
+                    let matchLen = bestEnd - i
+                    var identical = matchLen == rep.count
+                    if identical {
+                        for k in 0..<matchLen where buf[i + k] != rep[k] {
+                            identical = false
+                            break
+                        }
+                    }
+                    if !identical {
+                        if out.isEmpty {
+                            out.reserveCapacity(n + 32)
+                        }
+                        if copiedUntil < i {
+                            out.append(contentsOf: buf[copiedUntil..<i])
+                        }
+                        out.append(contentsOf: rep)
+                        copiedUntil = bestEnd
+                    }
+                    i = bestEnd
+                } else {
+                    i += 1
+                }
+            }
+
+            if out.isEmpty {
+                return text
+            }
+            if copiedUntil < n {
+                out.append(contentsOf: buf[copiedUntil..<n])
+            }
+            return String(decoding: out, as: UTF8.self)
+        }
+    }
+
+    @inline(__always)
+    private static func asciiLower(_ b: UInt8) -> UInt8 {
+        (b >= 65 && b <= 90) ? (b &+ 32) : b
+    }
+
+    @inline(__always)
+    private static func isASCIIWordByte(_ b: UInt8) -> Bool {
+        (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
     }
 }
