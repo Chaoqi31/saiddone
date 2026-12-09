@@ -8,6 +8,11 @@ enum HTTP {
         case rejected(status: Int, body: Data, error: EngineError)
     }
 
+    enum Attempt<T: Sendable>: Sendable {
+        case done(T)
+        case retry(EngineError)
+    }
+
     static func configuration(proxy: Proxy?) -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.waitsForConnectivity = false
@@ -63,27 +68,39 @@ enum HTTP {
     }
 
     static func perform(_ request: URLRequest, on session: URLSession) async throws(EngineError) -> Outcome {
+        try await withRetry {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else { throw EngineError.badResponse }
+            if (200..<300).contains(http.statusCode) { return .done(.success(data, http)) }
+            return try failureAttempt(status: http.statusCode, body: data) {
+                .rejected(status: $0, body: $1, error: $2)
+            }
+        }
+    }
+
+    static func withRetry<T: Sendable>(
+        canRetry: () -> Bool = { true },
+        operation: () async throws -> Attempt<T>
+    ) async throws(EngineError) -> T {
         var attempt = 0
         while true {
-            var failure: EngineError
-            var retryable: Bool
+            let failure: EngineError
+            let retryable: Bool
             do {
-                let (data, response) = try await session.data(for: request)
-                guard let http = response as? HTTPURLResponse else { throw EngineError.badResponse }
-                if (200..<300).contains(http.statusCode) { return .success(data, http) }
-                failure = error(status: http.statusCode, body: data)
-                retryable = failure.isTransient
-                if !retryable {
-                    if case .rejected = failure {
-                        return .rejected(status: http.statusCode, body: data, error: failure)
-                    }
-                    throw failure
+                switch try await operation() {
+                case let .done(value):
+                    return value
+                case let .retry(error):
+                    failure = error
+                    retryable = canRetry() && error.isTransient
                 }
             } catch let error as URLError {
                 failure = Self.error(error)
-                retryable = Self.isRetryable(error)
+                retryable = canRetry() && Self.isRetryable(error)
             } catch let error as EngineError {
                 throw error
+            } catch is CancellationError {
+                throw .cancelled
             } catch {
                 throw Task.isCancelled ? .cancelled : .badResponse
             }
@@ -93,7 +110,17 @@ enum HTTP {
         }
     }
 
-    /// Reads bytes from an `AsyncBytes` stream up to an optional byte ceiling (used for error bodies and JSON fallbacks).
+    static func failureAttempt<T: Sendable>(
+        status: Int,
+        body: Data,
+        rejected: (Int, Data, EngineError) -> T
+    ) throws(EngineError) -> Attempt<T> {
+        let failure = error(status: status, body: body)
+        if failure.isTransient { return .retry(failure) }
+        if case .rejected = failure { return .done(rejected(status, body, failure)) }
+        throw failure
+    }
+
     static func readData(from bytes: URLSession.AsyncBytes, limit: Int? = nil) async throws -> Data {
         var data = Data()
         for try await byte in bytes {

@@ -70,7 +70,6 @@ public struct PromptContext: Equatable, Sendable {
         return dynamic.isEmpty ? staticRules : staticRules + "\n\n" + dynamic
     }
 
-    /// Prepends transient screen/cursor context to the user message so the system prompt prefix stays byte-identical.
     func prependContext(to user: String) -> String {
         guard let contextBlock = activeContext?.promptBlock, !contextBlock.isEmpty else { return user }
         return contextBlock + "\n\n" + user
@@ -233,53 +232,108 @@ public enum Ask {
 /// prose) is decided, strips the header prefix, and suppresses streaming when an `"EDIT:"` reply will replace a
 /// non-empty selection instead of opening the answer panel.
 public struct AskStreamFilter: Sendable {
+    private enum Phase: Sendable {
+        case pendingThink(inBlock: Bool)
+        case pendingHeader
+        case streaming
+        case suppressed
+    }
+
     private let hasSelection: Bool
-    private var raw = ""
-    private var suppressed = false
-    private var lastEmitted = ""
+    private var phase: Phase = .pendingThink(inBlock: false)
+    private var buffer = ""
+    private var emitted = ""
 
     public init(selection: String) {
         self.hasSelection = !selection.isEmpty
     }
 
     public mutating func feed(_ delta: String) -> String? {
-        guard !suppressed, !delta.isEmpty else { return nil }
-        raw += delta
-
-        let trimmed = Self.dropLeadingWhitespace(raw[...])
-        guard !trimmed.isEmpty else { return nil }
-
-        let effective: Substring
-        if trimmed.hasPrefix("<think>") {
-            guard let end = trimmed.range(of: "</think>", options: .backwards) else { return nil }
-            effective = Self.dropLeadingWhitespace(trimmed[end.upperBound...])
-        } else if "<think>".hasPrefix(trimmed) {
+        guard !delta.isEmpty else { return nil }
+        switch phase {
+        case .suppressed:
             return nil
-        } else {
-            effective = trimmed
+        case .streaming:
+            return appendBody(delta[...])
+        case .pendingThink, .pendingHeader:
+            buffer += delta
+            return advance()
         }
-        guard !effective.isEmpty else { return nil }
+    }
 
-        let bodySlice: Substring
-        if effective.hasPrefix("EDIT:") {
-            if hasSelection {
-                suppressed = true
+    private mutating func advance() -> String? {
+        while true {
+            switch phase {
+            case .pendingThink(inBlock: false):
+                let trimmed = Self.dropLeadingWhitespace(buffer[...])
+                guard !trimmed.isEmpty else {
+                    buffer.removeAll(keepingCapacity: true)
+                    return nil
+                }
+                if trimmed.hasPrefix("<think>") {
+                    buffer = String(trimmed.dropFirst(7))
+                    phase = .pendingThink(inBlock: true)
+                } else if "<think>".hasPrefix(trimmed) {
+                    if trimmed.startIndex != buffer.startIndex { buffer = String(trimmed) }
+                    return nil
+                } else {
+                    if trimmed.startIndex != buffer.startIndex { buffer = String(trimmed) }
+                    phase = .pendingHeader
+                }
+
+            case .pendingThink(inBlock: true):
+                if let end = buffer.range(of: "</think>") {
+                    buffer = String(buffer[end.upperBound...])
+                    phase = .pendingHeader
+                } else {
+                    if buffer.count > 7 { buffer = String(buffer.suffix(7)) }
+                    return nil
+                }
+
+            case .pendingHeader:
+                let trimmed = Self.dropLeadingWhitespace(buffer[...])
+                guard !trimmed.isEmpty else {
+                    buffer.removeAll(keepingCapacity: true)
+                    return nil
+                }
+                if trimmed.hasPrefix("EDIT:") {
+                    if hasSelection {
+                        buffer.removeAll(keepingCapacity: false)
+                        phase = .suppressed
+                        return nil
+                    }
+                    let rest = trimmed.dropFirst(5)
+                    phase = .streaming
+                    let result = appendBody(rest)
+                    buffer.removeAll(keepingCapacity: false)
+                    return result
+                } else if trimmed.hasPrefix("ANSWER:") {
+                    let rest = trimmed.dropFirst(7)
+                    phase = .streaming
+                    let result = appendBody(rest)
+                    buffer.removeAll(keepingCapacity: false)
+                    return result
+                } else if "EDIT:".hasPrefix(trimmed) || "ANSWER:".hasPrefix(trimmed) {
+                    if trimmed.startIndex != buffer.startIndex { buffer = String(trimmed) }
+                    return nil
+                } else {
+                    phase = .streaming
+                    let result = appendBody(trimmed)
+                    buffer.removeAll(keepingCapacity: false)
+                    return result
+                }
+
+            case .streaming, .suppressed:
                 return nil
             }
-            bodySlice = Self.dropLeadingWhitespace(effective.dropFirst(5))
-        } else if effective.hasPrefix("ANSWER:") {
-            bodySlice = Self.dropLeadingWhitespace(effective.dropFirst(7))
-        } else if "EDIT:".hasPrefix(effective) || "ANSWER:".hasPrefix(effective) {
-            return nil
-        } else {
-            bodySlice = effective
         }
+    }
 
-        guard !bodySlice.isEmpty else { return nil }
-        let body = String(bodySlice)
-        guard body != lastEmitted else { return nil }
-        lastEmitted = body
-        return body
+    private mutating func appendBody(_ slice: Substring) -> String? {
+        let piece = emitted.isEmpty ? Self.dropLeadingWhitespace(slice) : slice
+        guard !piece.isEmpty else { return nil }
+        emitted += piece
+        return emitted
     }
 
     private static func dropLeadingWhitespace(_ s: Substring) -> Substring {

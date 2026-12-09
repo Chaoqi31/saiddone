@@ -226,14 +226,12 @@ struct DictationFlowTests {
         appendSpeech(to: startCall.capture)
         harness.dictation.finish()
 
-        // Mid-stream: AnswerPanel opens with stripped body and isStreaming == true before tail chunks release.
         await waitUntil(timeoutMs: 2_000) {
             firstChunkSent.withLock { $0 } && harness.answers.current?.text == "Swift "
         }
         #expect(harness.answers.isVisible)
         #expect(harness.answers.current == AnswerPanel.Answer(question: "what is Swift?", text: "Swift ", isStreaming: true))
 
-        // Release remaining SSE chunks and confirm clean transition to final non-streaming answer.
         gate.signal()
         await waitUntil(timeoutMs: 2_000) {
             harness.answers.current?.isStreaming == false && harness.dictation.phase == .idle
@@ -282,12 +280,57 @@ struct DictationFlowTests {
         #expect(harness.answers.current == nil)
     }
 
+    @Test func closingAnswerPanelMidStreamCancelsJobAndNeverReopens() async throws {
+        let folder = try temporaryFolder()
+        let gate = DispatchSemaphore(value: 0)
+        let firstChunkSent = OSAllocatedUnfairLock(initialState: false)
+        let server = GatedStreamingStubServer(
+            transcript: "explain structured concurrency",
+            streamChunks: [
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ANSWER:\\nFirst \"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"chunk\"}}]}\n\n",
+            ],
+            tailChunks: [
+                "data: {\"choices\":[{\"delta\":{\"content\":\" more tokens\"}}]}\n\n",
+                "data: [DONE]\n\n",
+            ],
+            onFirstBatchSent: { firstChunkSent.withLock { $0 = true } },
+            releaseTail: gate
+        )
+        let harness = makeStreamingAskHarness(folder: folder, server: server)
+
+        harness.dictation.start(.ask)
+        await waitUntil { harness.backend.pendingCount == 1 }
+        let startCall = try #require(harness.backend.resolveNext(with: .started))
+        await waitUntil { harness.recorder.state == .recording }
+        appendSpeech(to: startCall.capture)
+        harness.dictation.finish()
+
+        await waitUntil(timeoutMs: 2_000) {
+            firstChunkSent.withLock { $0 } && harness.answers.current?.text == "First chunk"
+        }
+        #expect(harness.answers.current?.isStreaming == true)
+
+        harness.answers.close()
+        #expect(!harness.answers.isVisible)
+        #expect(harness.answers.current == nil)
+
+        gate.signal()
+        await waitUntil(timeoutMs: 2_000) { harness.dictation.phase == .idle }
+        await settled()
+        #expect(!harness.answers.isVisible)
+        #expect(harness.answers.current == nil)
+        #expect(harness.dictation.notice == nil)
+        let entries = await harness.history.page(HistoryQuery())
+        #expect(entries.first?.outcome == .failed(.cancelled))
+    }
+
     private struct StreamingAskHarness {
         let dictation: Dictation
         let history: HistoryStore
         let answers: AnswerPanel
         let recorder: Recorder
-        let backend: StreamingStubRecorderBackend
+        let backend: TestRecorderBackend
     }
 
     private func makeStreamingAskHarness(folder: URL, server: GatedStreamingStubServer) -> StreamingAskHarness {
@@ -314,7 +357,7 @@ struct DictationFlowTests {
             sendCopy: {}
         )
         let answers = AnswerPanel(inserter: inserter)
-        let backend = StreamingStubRecorderBackend()
+        let backend = TestRecorderBackend()
         let recorder = Recorder(backend: backend, isAuthorized: { true }, observeDevices: false)
         let engines = Engines(files: ModelFiles(root: folder), makeSession: { _ in server.session }, idleTimeout: nil)
         let dictation = Dictation(
@@ -330,24 +373,6 @@ struct DictationFlowTests {
         )
         return StreamingAskHarness(dictation: dictation, history: history, answers: answers,
                                    recorder: recorder, backend: backend)
-    }
-
-    private func appendSpeech(to capture: Capture) {
-        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
-        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16_000)!
-        buffer.frameLength = 16_000
-        if let ptr = buffer.floatChannelData?[0] {
-            for i in 0..<16_000 { ptr[i] = Float(sin(Double(i) * 0.05) * 0.4) }
-        }
-        capture.append(buffer)
-    }
-
-    private func waitUntil(timeoutMs: Int = 1_000, _ condition: () -> Bool) async {
-        let steps = max(1, timeoutMs / 5)
-        for _ in 0..<steps {
-            if condition() { return }
-            try? await Task.sleep(for: .milliseconds(5))
-        }
     }
 
     /// Effects run inside `raise`, and jobs hop actors; give the main actor a moment to drain both.
@@ -383,40 +408,6 @@ extension DictationFlowTests {
     }
 
     private func speech() -> AudioSamples { AudioSamples(samples: [Float](repeating: 0.1, count: 16_000)) }
-}
-
-private final class StreamingStubRecorderBackend: RecorderBackend, @unchecked Sendable {
-    struct StartCall: Sendable {
-        let generation: Int
-        let capture: Capture
-        let continuation: CheckedContinuation<BackendStartOutcome, Never>
-    }
-
-    private let state = OSAllocatedUnfairLock(initialState: [StartCall]())
-
-    var pendingCount: Int { state.withLock(\.count) }
-
-    func cancelUpTo(_ generation: Int) {}
-    func stop(generation: Int) {}
-
-    func start(generation: Int, device: String?, bluetooth: Bool, keep: Bool, capture: Capture,
-               onCaptureLost: @escaping @Sendable (Int) -> Void) async -> BackendStartOutcome {
-        await withCheckedContinuation { continuation in
-            state.withLock {
-                $0.append(StartCall(generation: generation, capture: capture, continuation: continuation))
-            }
-        }
-    }
-
-    @discardableResult
-    func resolveNext(with outcome: BackendStartOutcome) -> StartCall? {
-        let call = state.withLock { calls -> StartCall? in
-            guard !calls.isEmpty else { return nil }
-            return calls.removeFirst()
-        }
-        call?.continuation.resume(returning: outcome)
-        return call
-    }
 }
 
 private final class GatedStreamingStubServer: @unchecked Sendable {

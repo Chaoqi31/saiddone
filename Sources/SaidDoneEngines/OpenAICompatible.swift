@@ -1,7 +1,6 @@
 import Foundation
 import SaidDoneCore
 
-/// Incremental parser for OpenAI-compatible Server-Sent Events (`text/event-stream`).
 struct SSEParser: Sendable {
     enum Event: Equatable, Sendable {
         case delta(String)
@@ -11,6 +10,20 @@ struct SSEParser: Sendable {
 
     private(set) var isDone = false
     private(set) var sawDataEvent = false
+    private(set) var text = ""
+
+    mutating func consume(_ rawLine: String, onDelta: (String) -> Void) -> Bool {
+        switch parseLine(rawLine) {
+        case let .delta(chunk):
+            text += chunk
+            onDelta(chunk)
+            return false
+        case .done:
+            return true
+        case .ignore:
+            return false
+        }
+    }
 
     mutating func parseLine(_ rawLine: String) -> Event {
         guard !isDone else { return .done }
@@ -57,15 +70,6 @@ struct OpenAICompatible: Sendable {
     }
 
     /// `dialect` nil sends only the model and the messages, which any compatible server accepts.
-    func chat(model: String, _ prompt: Prompt, dialect: ChatDialect?,
-              includeReasoningSwitch: Bool = true) async throws(EngineError) -> String {
-        switch try await chatOutcome(model: model, prompt, dialect: dialect,
-                                     includeReasoningSwitch: includeReasoningSwitch) {
-        case let .success(text): return text
-        case let .rejected(_, _, error): throw error
-        }
-    }
-
     func chatOutcome(model: String, _ prompt: Prompt, dialect: ChatDialect?,
                      includeReasoningSwitch: Bool = true) async throws(EngineError) -> ChatOutcome {
         let request = chatRequest(model: model, prompt, dialect: dialect,
@@ -84,76 +88,43 @@ struct OpenAICompatible: Sendable {
                            onDelta: @escaping @Sendable (String) -> Void) async throws(EngineError) -> ChatOutcome {
         let request = chatRequest(model: model, prompt, dialect: dialect,
                                   includeReasoningSwitch: includeReasoningSwitch, stream: true)
-        var attempt = 0
-        while true {
-            var emittedAnyChunk = false
-            var failure: EngineError
-            var retryable: Bool
-            do {
-                let (bytes, response) = try await session.bytes(for: request)
-                guard let http = response as? HTTPURLResponse else { throw EngineError.badResponse }
-                if !(200..<300).contains(http.statusCode) {
-                    let data = try await HTTP.readData(from: bytes, limit: 64 * 1024)
-                    failure = HTTP.error(status: http.statusCode, body: data)
-                    retryable = failure.isTransient
-                    if !retryable {
-                        if case .rejected = failure {
-                            return .rejected(status: http.statusCode, body: data, error: failure)
-                        }
-                        throw failure
-                    }
-                } else {
-                    let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
-                    if contentType.contains("text/event-stream") {
-                        var parser = SSEParser()
-                        var accumulated = ""
-                        for try await line in bytes.lines {
-                            if Task.isCancelled { throw EngineError.cancelled }
-                            switch parser.parseLine(line) {
-                            case let .delta(chunk):
-                                emittedAnyChunk = true
-                                accumulated += chunk
-                                onDelta(chunk)
-                            case .done:
-                                return .success(accumulated)
-                            case .ignore:
-                                break
-                            }
-                        }
-                        if Task.isCancelled { throw EngineError.cancelled }
-                        guard parser.sawDataEvent else { throw EngineError.badResponse }
-                        return .success(accumulated)
-                    } else {
-                        let data = try await HTTP.readData(from: bytes)
-                        if let content = Self.decodeChatJSON(data) {
-                            if !content.isEmpty {
-                                emittedAnyChunk = true
-                                onDelta(content)
-                            }
-                            return .success(content)
-                        }
-                        if let sseText = Self.decodeBufferedSSE(data, onDelta: { chunk in
-                            emittedAnyChunk = true
-                            onDelta(chunk)
-                        }) {
-                            return .success(sseText)
-                        }
-                        throw EngineError.badResponse
+        var emittedAnyChunk = false
+        return try await HTTP.withRetry(canRetry: { !emittedAnyChunk }) {
+            emittedAnyChunk = false
+            let (bytes, response) = try await session.bytes(for: request)
+            guard let http = response as? HTTPURLResponse else { throw EngineError.badResponse }
+            if !(200..<300).contains(http.statusCode) {
+                let data = try await HTTP.readData(from: bytes, limit: 64 * 1024)
+                return try HTTP.failureAttempt(status: http.statusCode, body: data) {
+                    .rejected(status: $0, body: $1, error: $2)
+                }
+            }
+            let emit: (String) -> Void = { chunk in
+                emittedAnyChunk = true
+                onDelta(chunk)
+            }
+            let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+            if contentType.contains("text/event-stream") {
+                var parser = SSEParser()
+                for try await line in bytes.lines {
+                    if Task.isCancelled { throw EngineError.cancelled }
+                    if parser.consume(line, onDelta: emit) {
+                        return .done(.success(parser.text))
                     }
                 }
-            } catch let error as URLError {
-                failure = HTTP.error(error)
-                retryable = !emittedAnyChunk && HTTP.isRetryable(error)
-            } catch let error as EngineError {
-                throw error
-            } catch is CancellationError {
-                throw .cancelled
-            } catch {
-                throw Task.isCancelled ? .cancelled : .badResponse
+                if Task.isCancelled { throw EngineError.cancelled }
+                guard parser.sawDataEvent else { throw EngineError.badResponse }
+                return .done(.success(parser.text))
             }
-            guard !emittedAnyChunk, attempt < 2, retryable, !Task.isCancelled else { throw failure }
-            attempt += 1
-            do { try await Task.sleep(for: .milliseconds(400 * attempt * attempt)) } catch { throw .cancelled }
+            let data = try await HTTP.readData(from: bytes)
+            if let content = Self.decodeChatJSON(data) {
+                if !content.isEmpty { emit(content) }
+                return .done(.success(content))
+            }
+            if let sseText = Self.decodeBufferedSSE(data, onDelta: emit) {
+                return .done(.success(sseText))
+            }
+            throw EngineError.badResponse
         }
     }
 
@@ -207,19 +178,12 @@ struct OpenAICompatible: Sendable {
     private static func decodeBufferedSSE(_ data: Data, onDelta: (String) -> Void) -> String? {
         guard let text = String(data: data, encoding: .utf8) else { return nil }
         var parser = SSEParser()
-        var accumulated = ""
         for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
-            switch parser.parseLine(String(line)) {
-            case let .delta(chunk):
-                accumulated += chunk
-                onDelta(chunk)
-            case .done:
-                return accumulated
-            case .ignore:
-                break
+            if parser.consume(String(line), onDelta: onDelta) {
+                return parser.text
             }
         }
-        return parser.sawDataEvent ? accumulated : nil
+        return parser.sawDataEvent ? parser.text : nil
     }
 
     func transcribe(model: String, audio: EncodedAudio, hints: RecognitionHints) async throws(EngineError) -> String {
@@ -314,20 +278,32 @@ actor CloudChatModel: StreamingChatModel {
     }
 
     func reply(to prompt: Prompt) async throws(EngineError) -> String {
-        try await streamReply(to: prompt, onDelta: { _ in })
+        try await send(prompt, onDelta: nil)
     }
 
     func streamReply(to prompt: Prompt, onDelta: @escaping @Sendable (String) -> Void) async throws(EngineError) -> String {
-        switch try await transport.chatStreamOutcome(model: model, prompt, dialect: dialect,
-                                                     includeReasoningSwitch: includeReasoningSwitch,
-                                                     onDelta: onDelta) {
+        try await send(prompt, onDelta: onDelta)
+    }
+
+    private func send(_ prompt: Prompt, onDelta: (@Sendable (String) -> Void)?) async throws(EngineError) -> String {
+        func attempt(dialect: ChatDialect?, includeReasoning: Bool) async throws(EngineError) -> OpenAICompatible.ChatOutcome {
+            if let onDelta {
+                try await transport.chatStreamOutcome(model: model, prompt, dialect: dialect,
+                                                      includeReasoningSwitch: includeReasoning,
+                                                      onDelta: onDelta)
+            } else {
+                try await transport.chatOutcome(model: model, prompt, dialect: dialect,
+                                                includeReasoningSwitch: includeReasoning)
+            }
+        }
+        switch try await attempt(dialect: dialect, includeReasoning: includeReasoningSwitch) {
         case let .success(text):
             return text
         case let .rejected(status, body, error):
             guard status == 400 else { throw error }
             switch dialect {
             case .standard:
-                switch try await transport.chatStreamOutcome(model: model, prompt, dialect: nil, onDelta: onDelta) {
+                switch try await attempt(dialect: nil, includeReasoning: includeReasoningSwitch) {
                 case let .success(reply):
                     dialect = nil
                     return reply
@@ -336,8 +312,7 @@ actor CloudChatModel: StreamingChatModel {
                 }
             case .openAI, .thinkingOff:
                 guard includeReasoningSwitch, Self.mentionsReasoningParameter(in: body) else { throw error }
-                switch try await transport.chatStreamOutcome(model: model, prompt, dialect: dialect,
-                                                             includeReasoningSwitch: false, onDelta: onDelta) {
+                switch try await attempt(dialect: dialect, includeReasoning: false) {
                 case let .success(reply):
                     includeReasoningSwitch = false
                     return reply

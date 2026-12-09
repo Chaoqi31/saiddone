@@ -256,7 +256,6 @@ struct PipelineTests {
     }
 
     @Test func askStreamFilterStripsHeadersHandlesChunkBoundariesAndSuppressesEdits() {
-        // 1. ANSWER: split across chunks, leading whitespace stripped, raw header never emitted.
         var answerFilter = AskStreamFilter(selection: "")
         var emitted: [String] = []
         for chunk in ["  \n", "ANS", "WER:", "\n", "Hello", " ", "world"] {
@@ -265,7 +264,6 @@ struct PipelineTests {
         #expect(emitted == ["Hello", "Hello ", "Hello world"])
         #expect(emitted.allSatisfy { !$0.contains("ANSWER:") })
 
-        // 2. EDIT: with non-empty selection is completely suppressed.
         var editFilter = AskStreamFilter(selection: "old text")
         var editEmitted: [String] = []
         for chunk in ["ED", "IT:", "\n", "Rewritten", " text"] {
@@ -273,7 +271,6 @@ struct PipelineTests {
         }
         #expect(editEmitted.isEmpty)
 
-        // 3. EDIT: with empty selection strips EDIT: and streams body (matching Ask.parse).
         var emptySelEdit = AskStreamFilter(selection: "")
         var emptySelEmitted: [String] = []
         for chunk in ["ED", "IT:\n", "Direct answer"] {
@@ -281,23 +278,19 @@ struct PipelineTests {
         }
         #expect(emptySelEmitted == ["Direct answer"])
 
-        // 4. Ambiguous prefix "ANSWER" (6 chars) buffers until 7th char diverges ("S"), then emits full prose.
         var proseFilter = AskStreamFilter(selection: "")
         #expect(proseFilter.feed("ANS") == nil)
         #expect(proseFilter.feed("WER") == nil)
         #expect(proseFilter.feed("S are clear.") == "ANSWERS are clear.")
 
-        // 5. Model omits header completely -> emits prose directly.
         var directFilter = AskStreamFilter(selection: "")
         #expect(directFilter.feed("Swift ") == "Swift ")
         #expect(directFilter.feed("6.2") == "Swift 6.2")
 
-        // 6. Non-empty selection with ANSWER: still streams the answer body cleanly.
         var selAnswerFilter = AskStreamFilter(selection: "let x = 1")
         #expect(selAnswerFilter.feed("ANSWER:\nIt declares ") == "It declares ")
         #expect(selAnswerFilter.feed("a constant.") == "It declares a constant.")
 
-        // 7. Leading <think> block is held until </think> closes, then ANSWER: is stripped.
         var thinkFilter = AskStreamFilter(selection: "")
         #expect(thinkFilter.feed("<thi") == nil)
         #expect(thinkFilter.feed("nk>secret reasoning") == nil)
@@ -305,8 +298,31 @@ struct PipelineTests {
         #expect(thinkFilter.feed("WER:\nVisible") == "Visible")
     }
 
+    @Test func askStreamFilterPreservesLiteralClosingThinkTagInBodyAfterOpeningThinkBlock() {
+        var filter = AskStreamFilter(selection: "")
+        var emitted: [String] = []
+        for chunk in [
+            "<think>internal ",
+            "chain of thought</thi",
+            "nk>\nANSWER:\n",
+            "Use ",
+            "</think>",
+            " to close the ",
+            "</thi",
+            "nk> tag.",
+        ] {
+            if let text = filter.feed(chunk) { emitted.append(text) }
+        }
+        #expect(emitted == [
+            "Use ",
+            "Use </think>",
+            "Use </think> to close the ",
+            "Use </think> to close the </thi",
+            "Use </think> to close the </think> tag.",
+        ])
+    }
+
     @Test func streamingAskPipelineEmitsCleanPartialsAndSuppressesEditStreaming() async throws {
-        // 1. Pure Ask streams cleaned partial answers and finishes with .answer.
         let streamingChat = ScriptedStreamingChat(chunks: ["ANS", "WER:\n", "Swift ", "is fast."])
         let pipeline = Pipeline(transcriber: StubTranscriber(result: .success("what is swift")), chat: streamingChat)
         let partials = PartialRecorder()
@@ -316,7 +332,6 @@ struct PipelineTests {
         #expect(partials.values.map(\.0) == ["what is swift", "what is swift"])
         #expect(partials.values.map(\.1) == ["Swift ", "Swift is fast."])
 
-        // 2. Ask with selection and EDIT: emits zero partials and returns .replaceSelection.
         let editChat = ScriptedStreamingChat(chunks: ["ED", "IT:\n", "Shorter."])
         let editPipeline = Pipeline(transcriber: StubTranscriber(result: .success("shorten it")), chat: editChat)
         let editPartials = PartialRecorder()
@@ -326,7 +341,6 @@ struct PipelineTests {
         #expect(editResult.output == .replaceSelection("Shorter."))
         #expect(editPartials.values.isEmpty)
 
-        // 3. Dictate does not emit partial answers even if onPartialAnswer is provided.
         let dictateChat = ScriptedStreamingChat(chunks: ["Clean ", "text."])
         let dictatePipeline = Pipeline(transcriber: StubTranscriber(result: .success("um clean text")), chat: dictateChat)
         let dictatePartials = PartialRecorder()

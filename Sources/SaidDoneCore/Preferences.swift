@@ -26,6 +26,10 @@ public struct Preferences: Codable, Equatable, Sendable {
     public var shareContextWithCloud = true
     public var onboardingCompleted = false
 
+    public var allowsScreenContext: Bool {
+        screenContext != .off && (ai.isLocal || shareContextWithCloud)
+    }
+
     public init() {}
 
     /// Decodes each top-level key on its own, so a setting written by another version (or damaged by hand) resets

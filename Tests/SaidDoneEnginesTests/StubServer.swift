@@ -100,32 +100,25 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
             let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1",
                                            headerFields: headers)!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            if let waitBeforeFail {
-                let proto = self
-                DispatchQueue.global(qos: .userInitiated).async {
-                    for chunk in chunks {
-                        if proto.stateLock.withLock({ proto.stopped }) { return }
-                        proto.client?.urlProtocol(proto, didLoad: chunk)
-                    }
-                    _ = waitBeforeFail.wait(timeout: .now() + .seconds(5))
-                    if proto.stateLock.withLock({ proto.stopped }) { return }
-                    if let code = failAfterChunks {
-                        proto.client?.urlProtocol(proto, didFailWithError: URLError(code))
-                    } else {
-                        proto.client?.urlProtocolDidFinishLoading(proto)
-                    }
-                }
-            } else {
+            let deliver: @Sendable () -> Void = {
                 for chunk in chunks {
-                    if stateLock.withLock({ stopped }) { return }
-                    client?.urlProtocol(self, didLoad: chunk)
+                    if self.stateLock.withLock({ self.stopped }) { return }
+                    self.client?.urlProtocol(self, didLoad: chunk)
                 }
-                if stateLock.withLock({ stopped }) { return }
+                if let waitBeforeFail {
+                    _ = waitBeforeFail.wait(timeout: .now() + .seconds(5))
+                }
+                if self.stateLock.withLock({ self.stopped }) { return }
                 if let code = failAfterChunks {
-                    client?.urlProtocol(self, didFailWithError: URLError(code))
+                    self.client?.urlProtocol(self, didFailWithError: URLError(code))
                 } else {
-                    client?.urlProtocolDidFinishLoading(self)
+                    self.client?.urlProtocolDidFinishLoading(self)
                 }
+            }
+            if waitBeforeFail != nil {
+                DispatchQueue.global(qos: .userInitiated).async(execute: deliver)
+            } else {
+                deliver()
             }
         }
     }

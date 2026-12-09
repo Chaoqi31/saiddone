@@ -314,44 +314,17 @@ public struct Pipeline: Sendable {
     }
 
     public func run(_ audio: AudioSamples, _ request: Request, _ context: JobContext, budget: Duration?,
-                    stage report: @escaping @Sendable (Stage) -> Void = { _ in })
+                    stage report: @escaping @Sendable (Stage) -> Void)
     async throws(PipelineFailure) -> PipelineResult {
         try await run(audio, request, context, budget: budget, resolveTone: nil, resolveContext: nil,
                       onPartialAnswer: nil, liveSession: nil, stage: report)
     }
 
     public func run(_ audio: AudioSamples, _ request: Request, _ context: JobContext, budget: Duration?,
-                    resolveContext: (@Sendable () async -> ActiveContext?)?,
-                    stage report: @escaping @Sendable (Stage) -> Void = { _ in })
-    async throws(PipelineFailure) -> PipelineResult {
-        try await run(audio, request, context, budget: budget, resolveTone: nil, resolveContext: resolveContext,
-                      onPartialAnswer: nil, liveSession: nil, stage: report)
-    }
-
-    public func run(_ audio: AudioSamples, _ request: Request, _ context: JobContext, budget: Duration?,
-                    resolveTone: (@Sendable () async -> String?)?,
-                    resolveContext: (@Sendable () async -> ActiveContext?)? = nil,
-                    stage report: @escaping @Sendable (Stage) -> Void = { _ in })
-    async throws(PipelineFailure) -> PipelineResult {
-        try await run(audio, request, context, budget: budget, resolveTone: resolveTone, resolveContext: resolveContext,
-                      onPartialAnswer: nil, liveSession: nil, stage: report)
-    }
-
-    public func run(_ audio: AudioSamples, _ request: Request, _ context: JobContext, budget: Duration?,
-                    resolveTone: (@Sendable () async -> String?)? = nil,
-                    resolveContext: (@Sendable () async -> ActiveContext?)? = nil,
-                    onPartialAnswer: (@Sendable (String, String) -> Void)?,
-                    stage report: @escaping @Sendable (Stage) -> Void = { _ in })
-    async throws(PipelineFailure) -> PipelineResult {
-        try await run(audio, request, context, budget: budget, resolveTone: resolveTone, resolveContext: resolveContext,
-                      onPartialAnswer: onPartialAnswer, liveSession: nil, stage: report)
-    }
-
-    public func run(_ audio: AudioSamples, _ request: Request, _ context: JobContext, budget: Duration?,
                     resolveTone: (@Sendable () async -> String?)? = nil,
                     resolveContext: (@Sendable () async -> ActiveContext?)? = nil,
                     onPartialAnswer: (@Sendable (String, String) -> Void)? = nil,
-                    liveSession: (any TranscriptionSession)?,
+                    liveSession: (any TranscriptionSession)? = nil,
                     stage report: @escaping @Sendable (Stage) -> Void = { _ in })
     async throws(PipelineFailure) -> PipelineResult {
         let clock = ContinuousClock()

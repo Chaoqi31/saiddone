@@ -19,6 +19,7 @@ struct OpenAICompatibleTests {
         #expect(sent.request.url?.absoluteString == "https://\(server.host)/v1/chat/completions")
         #expect(sent.request.value(forHTTPHeaderField: "Authorization") == "Bearer sk-test")
         #expect(sent.json["model"] as? String == "m1")
+        #expect(sent.json["stream"] as? Bool == false)
         #expect(sent.json["max_tokens"] as? Int == 512)
         #expect(sent.json["temperature"] as? Int == 0)
         #expect(sent.request.timeoutInterval == 18)
@@ -239,7 +240,6 @@ struct OpenAICompatibleTests {
     }
 
     @Test func cloudChatStreamsSSEChunksAndPreservesFallbacks() async throws {
-        // 1. Multi-chunk SSE stream with keepalive, reasoning delta, content chunks, and [DONE].
         let sseServer = StubServer { _ in
             .sse([
                 ": OPENROUTER PROCESSING\n\n",
@@ -256,7 +256,6 @@ struct OpenAICompatibleTests {
         #expect(deltas.values == ["ANSWER:\n", "Hello", " streaming"])
         #expect(sseServer.received.first?.json["stream"] as? Bool == true)
 
-        // 2. JSON fallback when server ignores stream: true and replies with application/json.
         let jsonServer = StubServer { _ in
             .json(ok, headers: ["Content-Type": "application/json"])
         }
@@ -265,7 +264,6 @@ struct OpenAICompatibleTests {
         #expect(fallback == "Hi.")
         #expect(jsonDeltas.values == ["Hi."])
 
-        // 3. HTTP 400 reasoning fallback works cleanly over SSE streaming and remembers.
         let fallbackServer = StubServer { received in
             if received.json["reasoning_effort"] != nil {
                 return .json(["error": ["message": "Unsupported parameter: 'reasoning_effort'"]], status: 400,
@@ -287,7 +285,6 @@ struct OpenAICompatibleTests {
         #expect(fallbackServer.received.count == 3)
         #expect(fallbackServer.received[2].json["reasoning_effort"] == nil)
 
-        // 4. HTTP 429 quota exhaustion fails fast with 0 retries over streaming.
         let quotaServer = StubServer { _ in
             .json(["error": ["message": "You exceeded your current quota.", "code": "insufficient_quota"]],
                   status: 429, headers: ["Content-Type": "application/json"])
@@ -296,7 +293,6 @@ struct OpenAICompatibleTests {
                 == .rejected("You exceeded your current quota."))
         #expect(quotaServer.received.count == 1)
 
-        // 5. Transient 500 before any bytes stream retries and succeeds when next attempt streams.
         let flakyServer = StubServer { [counter = Counter()] _ in
             counter.next() == 1
                 ? .http(503)
@@ -311,7 +307,6 @@ struct OpenAICompatibleTests {
         #expect(recoveredDeltas.values == ["Recovered"])
         #expect(flakyServer.received.count == 2)
 
-        // 6. Mid-stream disconnect after emitting a chunk must NOT retry (prevents duplicated output).
         let dropGate = DispatchSemaphore(value: 0)
         let midDropServer = StubServer { _ in
             .sse([

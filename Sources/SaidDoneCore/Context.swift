@@ -112,9 +112,9 @@ public enum ContextSanitizer {
     public static func redactSecrets(_ text: String) -> String {
         guard !text.isEmpty else { return text }
         var output = text
-        for (regex, template) in secretRules {
+        for rule in secretRules {
             let range = NSRange(location: 0, length: (output as NSString).length)
-            output = regex.stringByReplacingMatches(in: output, options: [], range: range, withTemplate: template)
+            output = rule.regex.stringByReplacingMatches(in: output, options: [], range: range, withTemplate: rule.template)
         }
         return output
     }
@@ -189,8 +189,6 @@ public enum ContextSanitizer {
         return result
     }
 
-    // MARK: - Private
-
     private static func sanitizeSingleLine(_ text: String?, maxLength: Int) -> String? {
         guard let text else { return nil }
         let collapsed = redactSecrets(text)
@@ -203,7 +201,6 @@ public enum ContextSanitizer {
         return String(collapsed.prefix(maxLength)).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Keeps the suffix closest to the caret and preserves trailing whitespace so spacing/capitalization stay visible.
     private static func sanitizeBeforeCaret(_ text: String?) -> String? {
         guard let text else { return nil }
         let normalized = normalizeNewlines(redactSecrets(text))
@@ -212,7 +209,6 @@ public enum ContextSanitizer {
         return String(normalized.suffix(maxBeforeCaretLength))
     }
 
-    /// Keeps the prefix closest to the caret and preserves leading whitespace/punctuation right after the caret.
     private static func sanitizeAfterCaret(_ text: String?) -> String? {
         guard let text else { return nil }
         let normalized = normalizeNewlines(redactSecrets(text))
@@ -221,7 +217,6 @@ public enum ContextSanitizer {
         return String(normalized.prefix(maxAfterCaretLength))
     }
 
-    /// Keeps the trailing (most recent) visible window text.
     private static func sanitizeVisibleText(_ text: String?) -> String? {
         guard let text else { return nil }
         let normalized = collapseBlankLines(normalizeNewlines(redactSecrets(text)))
@@ -258,46 +253,48 @@ public enum ContextSanitizer {
 
     private static let excessNewlinesRegex = try! NSRegularExpression(pattern: "\n{3,}")
 
-    private static let secretRules: [(NSRegularExpression, String)] = [
-        // API keys: OpenAI/Anthropic/DeepSeek/OpenRouter, Tavily, Groq, GitHub, Hugging Face, Google, Zhipu.
-        (
-            try! NSRegularExpression(
-                pattern: #"(?<![A-Za-z0-9_-])(?:sk-(?:proj-|svcacct-|or-v1-|ant-api[0-9]{2}-)?[A-Za-z0-9_-]{16,}|tvly-(?:dev-|prod-)?[A-Za-z0-9_-]{12,}|gsk_[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|hf_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,})(?![A-Za-z0-9_-])|(?<![0-9a-fA-F])[0-9a-fA-F]{32}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])"#
-            ),
-            "[REDACTED]"
+    private struct SecretRule: Sendable {
+        let name: String
+        let regex: NSRegularExpression
+        let template: String
+
+        init(_ name: String, pattern: String, template: String) {
+            self.name = name
+            self.regex = try! NSRegularExpression(pattern: pattern)
+            self.template = template
+        }
+    }
+
+    private static let secretRules: [SecretRule] = [
+        SecretRule(
+            "apiKey",
+            pattern: #"(?<![A-Za-z0-9_-])(?:sk-(?:proj-|svcacct-|or-v1-|ant-api[0-9]{2}-)?[A-Za-z0-9_-]{16,}|tvly-(?:dev-|prod-)?[A-Za-z0-9_-]{12,}|gsk_[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|hf_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,})(?![A-Za-z0-9_-])|(?<![0-9a-fA-F])[0-9a-fA-F]{32}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])"#,
+            template: "[REDACTED]"
         ),
-        // Bearer / Basic authorization headers (guards against common English prose like "Basic authentication").
-        (
-            try! NSRegularExpression(
-                pattern: #"\b((?i:Bearer))[ \t]+(?!\[REDACTED\])(?:(?=[A-Za-z0-9._~+/=-]*(?:[0-9._~+/=-]|[A-Z]))[A-Za-z0-9._~+/=-]{8,}|[a-z]{16,})"#
-            ),
-            "$1 [REDACTED]"
+        SecretRule(
+            "bearerAuth",
+            pattern: #"\b((?i:Bearer))[ \t]+(?!\[REDACTED\])(?:(?=[A-Za-z0-9._~+/=-]*(?:[0-9._~+/=-]|[A-Z]))[A-Za-z0-9._~+/=-]{8,}|[a-z]{16,})"#,
+            template: "$1 [REDACTED]"
         ),
-        (
-            try! NSRegularExpression(
-                pattern: #"\b((?i:Basic))[ \t]+(?!\[REDACTED\])(?=[A-Za-z0-9+/=]*(?:[0-9+/=]|[A-Z]))[A-Za-z0-9+/=]{8,}"#
-            ),
-            "$1 [REDACTED]"
+        SecretRule(
+            "basicAuth",
+            pattern: #"\b((?i:Basic))[ \t]+(?!\[REDACTED\])(?=[A-Za-z0-9+/=]*(?:[0-9+/=]|[A-Z]))[A-Za-z0-9+/=]{8,}"#,
+            template: "$1 [REDACTED]"
         ),
-        // Quoted and unquoted password / token / secret / apikey assignments.
-        (
-            try! NSRegularExpression(
-                pattern: #"(?i)\b([A-Za-z0-9_.-]*(?:password|passwd|pwd|token|secret|api[_-]?key)[A-Za-z0-9_.-]*["']?[ \t]*[:=][ \t]*)(["'])(?!\[REDACTED\]\2)([^"'\n\r]+)\2"#
-            ),
-            "$1$2[REDACTED]$2"
+        SecretRule(
+            "quotedAssignment",
+            pattern: #"(?i)\b([A-Za-z0-9_.-]*(?:password|passwd|pwd|token|secret|api[_-]?key)[A-Za-z0-9_.-]*["']?[ \t]*[:=][ \t]*)(["'])(?!\[REDACTED\]\2)([^"'\n\r]+)\2"#,
+            template: "$1$2[REDACTED]$2"
         ),
-        (
-            try! NSRegularExpression(
-                pattern: #"(?i)\b([A-Za-z0-9_.-]*(?:password|passwd|pwd|token|secret|api[_-]?key)[A-Za-z0-9_.-]*[ \t]*[:=][ \t]*)(?!\[REDACTED\])([^\s"',;}\])]+)"#
-            ),
-            "$1[REDACTED]"
+        SecretRule(
+            "unquotedAssignment",
+            pattern: #"(?i)\b([A-Za-z0-9_.-]*(?:password|passwd|pwd|token|secret|api[_-]?key)[A-Za-z0-9_.-]*[ \t]*[:=][ \t]*)(?!\[REDACTED\])([^\s"',;}\])]+)"#,
+            template: "$1[REDACTED]"
         ),
-        // 16-digit payment card numbers (contiguous, space-separated, or hyphen-separated).
-        (
-            try! NSRegularExpression(
-                pattern: #"(?<!\d)(?:\d{4}-\d{4}-\d{4}-\d{4}|\d{4} \d{4} \d{4} \d{4}|\d{16})(?!\d)"#
-            ),
-            "[REDACTED]"
+        SecretRule(
+            "paymentCard",
+            pattern: #"(?<!\d)(?:\d{4}-\d{4}-\d{4}-\d{4}|\d{4} \d{4} \d{4} \d{4}|\d{16})(?!\d)"#,
+            template: "[REDACTED]"
         ),
     ]
 

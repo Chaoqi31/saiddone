@@ -9,69 +9,10 @@ import Testing
 
 @MainActor
 struct ConcurrencyRegressionTests {
-    private final class ControllableBackend: RecorderBackend, @unchecked Sendable {
-        struct StartCall: Sendable {
-            let generation: Int
-            let keep: Bool
-            let capture: Capture
-            let onCaptureLost: @Sendable (Int) -> Void
-            let continuation: CheckedContinuation<BackendStartOutcome, Never>
-        }
-
-        private struct State {
-            var startCalls = 0
-            var cancelledUpTo = 0
-            var pendingStarts: [StartCall] = []
-            var stoppedGenerations: [Int] = []
-        }
-
-        private let state = OSAllocatedUnfairLock(initialState: State())
-
-        func cancelUpTo(_ generation: Int) {
-            state.withLock { $0.cancelledUpTo = max($0.cancelledUpTo, generation) }
-        }
-
-        func start(generation: Int, device: String?, bluetooth: Bool, keep: Bool, capture: Capture,
-                   onCaptureLost: @escaping @Sendable (Int) -> Void) async -> BackendStartOutcome {
-            await withCheckedContinuation { continuation in
-                state.withLock {
-                    $0.startCalls += 1
-                    $0.pendingStarts.append(StartCall(
-                        generation: generation,
-                        keep: keep,
-                        capture: capture,
-                        onCaptureLost: onCaptureLost,
-                        continuation: continuation
-                    ))
-                }
-            }
-        }
-
-        func stop(generation: Int) {
-            state.withLock {
-                $0.cancelledUpTo = max($0.cancelledUpTo, generation)
-                $0.stoppedGenerations.append(generation)
-            }
-        }
-
-        var startCallCount: Int { state.withLock { $0.startCalls } }
-        var pendingCount: Int { state.withLock { $0.pendingStarts.count } }
-
-        @discardableResult
-        func resolveNext(with outcome: BackendStartOutcome) -> StartCall? {
-            let call = state.withLock { state -> StartCall? in
-                guard !state.pendingStarts.isEmpty else { return nil }
-                return state.pendingStarts.removeFirst()
-            }
-            call?.continuation.resume(returning: outcome)
-            return call
-        }
-    }
-
     private struct Harness {
         let dictation: Dictation
         let recorder: Recorder
-        let backend: ControllableBackend
+        let backend: TestRecorderBackend
         let history: HistoryStore
         let settings: SettingsStore
     }
@@ -100,7 +41,7 @@ struct ConcurrencyRegressionTests {
         let setup = SetupStatus(settings: settings, vault: vault, library: library, permissions: permissions)
         let history = HistoryStore(folder: folder.appending(path: "history"))
         let dictionary = DictionaryStore(url: folder.appending(path: "dictionary.json"))
-        let backend = ControllableBackend()
+        let backend = TestRecorderBackend()
         let recorder = Recorder(backend: backend, isAuthorized: { true }, observeDevices: false)
         let resolvedInserter = inserter ?? Inserter(
             pasteboard: NSPasteboard(name: .init("ConcurrencyTests-\(UUID().uuidString)")),
@@ -121,19 +62,6 @@ struct ConcurrencyRegressionTests {
         return Harness(dictation: dictation, recorder: recorder, backend: backend, history: history, settings: settings)
     }
 
-    private func speechBuffer(seconds: Double = 1.0) throws -> AVAudioPCMBuffer {
-        let count = AVAudioFrameCount(seconds * 16_000)
-        let format = try #require(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false))
-        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: count))
-        buffer.frameLength = count
-        if let ptr = buffer.floatChannelData?[0] {
-            for i in 0..<Int(count) {
-                ptr[i] = Float(sin(Double(i) * 0.05) * 0.4)
-            }
-        }
-        return buffer
-    }
-
     private func freshPasteboard() -> NSPasteboard {
         let pb = NSPasteboard(name: .init("ConcurrencyPB-\(UUID().uuidString)"))
         pb.clearContents()
@@ -146,14 +74,6 @@ struct ConcurrencyRegressionTests {
         item.setData(Data(), forType: PasteboardSnapshot.concealedType)
         pb.clearContents()
         pb.writeObjects([item])
-    }
-
-    private func waitUntil(timeoutMs: Int = 1_000, _ condition: () -> Bool) async {
-        let steps = max(1, timeoutMs / 5)
-        for _ in 0..<steps {
-            if condition() { return }
-            try? await Task.sleep(for: .milliseconds(5))
-        }
     }
 
     // MARK: - Bug 1: SingleActiveRecorderMode (Zombie live mic)
@@ -207,7 +127,7 @@ struct ConcurrencyRegressionTests {
         let startCall = try #require(harness.backend.resolveNext(with: .started))
         await waitUntil { harness.recorder.state == .recording }
 
-        startCall.capture.append(try speechBuffer(seconds: 1.0))
+        startCall.capture.append(makeSpeechBuffer(seconds: 1.0))
 
         // Simulate microphone vanishing mid-recording after route recovery fails.
         startCall.onCaptureLost(startCall.generation)
@@ -224,7 +144,7 @@ struct ConcurrencyRegressionTests {
     }
 
     @Test func recorderPreservesSamplesAcrossCaptureLostUntilStop() async throws {
-        let backend = ControllableBackend()
+        let backend = TestRecorderBackend()
         let recorder = Recorder(backend: backend, isAuthorized: { true }, observeDevices: false)
 
         let startTask = Task { try await recorder.start(.automatic) }
@@ -232,7 +152,7 @@ struct ConcurrencyRegressionTests {
         let call = try #require(backend.resolveNext(with: .started))
         _ = try await startTask.value
 
-        call.capture.append(try speechBuffer(seconds: 0.5))
+        call.capture.append(makeSpeechBuffer(seconds: 0.5))
 
         var harvested: AudioSamples?
         recorder.onCaptureLost = {
@@ -264,7 +184,7 @@ struct ConcurrencyRegressionTests {
         let call = try #require(harness.backend.resolveNext(with: .started))
         await waitUntil { harness.recorder.state == .recording }
 
-        call.capture.append(try speechBuffer(seconds: 1.0))
+        call.capture.append(makeSpeechBuffer(seconds: 1.0))
 
         // Finish recording while Ask selection probe is still polling in `selectedText()`.
         harness.dictation.finish()

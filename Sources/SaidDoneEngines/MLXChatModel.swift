@@ -6,8 +6,7 @@ import MLXLMCommon
 import os
 import SaidDoneCore
 
-/// Pure token-prefix and per-layer KV-cache trim planner. Avoids upstream `MLXLMCommon.trimPromptCache`, which
-/// only trims `cache.first` instead of every transformer layer.
+/// Avoids upstream `MLXLMCommon.trimPromptCache`, which only trims `cache.first` instead of every transformer layer.
 struct PromptPrefixPlan: Sendable {
     static func commonPrefixLength(_ lhs: [Int], _ rhs: [Int]) -> Int {
         let limit = min(lhs.count, rhs.count)
@@ -23,8 +22,16 @@ struct PromptPrefixPlan: Sendable {
         min(commonPrefixLength(cached, next), max(0, next.count - 1))
     }
 
-    /// Verifies non-empty, uniform offsets >= target across all trimmable layers, trims every layer `i` to `target`,
-    /// and confirms every layer trimmed the exact requested count.
+    static func trim(_ cache: [KVCache], to target: Int) -> Bool {
+        guard !cache.isEmpty else { return false }
+        return trimLayers(
+            cache.map(\.offset),
+            trimmable: cache.map(\.isTrimmable),
+            to: target,
+            trim: { cache[$0].trim($1) }
+        ) && cache.allSatisfy { $0.offset == target }
+    }
+
     static func trimLayers(_ offsets: [Int], trimmable: [Bool], to target: Int, trim: (Int, Int) -> Int) -> Bool {
         guard !offsets.isEmpty, offsets.count == trimmable.count, target >= 0 else { return false }
         guard trimmable.allSatisfy({ $0 }) else { return false }
@@ -42,8 +49,7 @@ struct PromptPrefixPlan: Sendable {
     }
 }
 
-/// Exclusive ownership transfer box for evaluated `[KVCache]` between `MLXChatModel` and `ModelContainer`.
-/// Always synchronized via `Stream().synchronize()` before moving across actor boundaries.
+/// Synchronized via `Stream().synchronize()` before moving `[KVCache]` across actor boundaries.
 private final class PrefixCacheBox: @unchecked Sendable {
     let tokens: [Int]
     let cache: [KVCache]
@@ -75,10 +81,23 @@ actor MLXChatModel: StreamingChatModel, LocalEngine {
         try await streamReply(to: prompt, onDelta: { _ in })
     }
 
+    static func streamDelta(previous: String, decoded: String) -> String? {
+        guard !decoded.hasSuffix("\u{fffd}"), decoded.utf8.count > previous.utf8.count else { return nil }
+        if decoded.utf8.starts(with: previous.utf8) {
+            let start = decoded.utf8.index(decoded.utf8.startIndex, offsetBy: previous.utf8.count)
+            let delta = String(decoding: decoded.utf8[start...], as: UTF8.self)
+            return delta.isEmpty ? nil : delta
+        }
+        if decoded.unicodeScalars.count > previous.unicodeScalars.count {
+            let delta = String(decoded.unicodeScalars.dropFirst(previous.unicodeScalars.count))
+            return delta.isEmpty ? nil : delta
+        }
+        return nil
+    }
+
     func streamReply(to prompt: Prompt, onDelta: @escaping @Sendable (String) -> Void) async throws(EngineError) -> String {
         let container = try await container()
         let parameters = GenerateParameters(maxTokens: prompt.maxOutputTokens, temperature: 0)
-        // Take exclusive ownership before suspending so concurrent callers never alias an in-flight KV cache.
         let cachedPrefix = self.prefixCache
         self.prefixCache = nil
         do {
@@ -95,14 +114,7 @@ actor MLXChatModel: StreamingChatModel, LocalEngine {
                    !cachedPrefix.cache.isEmpty,
                    cachedPrefix.cache.allSatisfy({ $0.offset == cachedPrefix.tokens.count }) {
                     let reusable = PromptPrefixPlan.reusablePrefixLength(cached: cachedPrefix.tokens, next: fullTokens)
-                    if reusable > 0,
-                       PromptPrefixPlan.trimLayers(
-                           cachedPrefix.cache.map(\.offset),
-                           trimmable: cachedPrefix.cache.map(\.isTrimmable),
-                           to: reusable,
-                           trim: { cachedPrefix.cache[$0].trim($1) }
-                       ),
-                       cachedPrefix.cache.allSatisfy({ $0.offset == reusable }) {
+                    if reusable > 0, PromptPrefixPlan.trim(cachedPrefix.cache, to: reusable) {
                         cache = cachedPrefix.cache
                         evalInput = LMInput(tokens: MLXArray(Array(fullTokens[reusable...])))
                     } else {
@@ -150,11 +162,8 @@ actor MLXChatModel: StreamingChatModel, LocalEngine {
                     generatedTokens.append(token)
                     segmentTokens.append(token)
                     let decoded = context.tokenizer.decode(tokens: segmentTokens)
-                    if !decoded.hasSuffix("\u{fffd}"), decoded.count > segmentText.count {
-                        let delta = String(decoded.dropFirst(segmentText.count))
-                        if !delta.isEmpty {
-                            onDelta(delta)
-                        }
+                    if let delta = Self.streamDelta(previous: segmentText, decoded: decoded) {
+                        onDelta(delta)
                         if decoded.hasSuffix("\n") {
                             segmentTokens = [token]
                             segmentText = context.tokenizer.decode(tokens: segmentTokens)
@@ -173,15 +182,7 @@ actor MLXChatModel: StreamingChatModel, LocalEngine {
 
                 let output = context.tokenizer.decode(tokens: generatedTokens)
                 var nextPrefixCache: PrefixCacheBox?
-                if !fullTokens.isEmpty,
-                   !cache.isEmpty,
-                   PromptPrefixPlan.trimLayers(
-                       cache.map(\.offset),
-                       trimmable: cache.map(\.isTrimmable),
-                       to: fullTokens.count,
-                       trim: { cache[$0].trim($1) }
-                   ),
-                   cache.allSatisfy({ $0.offset == fullTokens.count }) {
+                if !fullTokens.isEmpty, PromptPrefixPlan.trim(cache, to: fullTokens.count) {
                     nextPrefixCache = PrefixCacheBox(tokens: fullTokens, cache: cache)
                 }
                 return (output, nextPrefixCache)
@@ -191,7 +192,6 @@ actor MLXChatModel: StreamingChatModel, LocalEngine {
             }
             return output
         } catch {
-            self.prefixCache = nil
             throw (Task.isCancelled || error is CancellationError) ? .cancelled : .badResponse
         }
     }

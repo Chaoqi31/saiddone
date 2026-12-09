@@ -43,8 +43,6 @@ private final class EventLog: @unchecked Sendable {
 }
 
 struct ContextTests {
-    // MARK: - Blocking
-
     @Test func blockedPasswordManagersAndSecureFieldsReturnEmpty() {
         let expectedBlocked = [
             "com.1password.1password",
@@ -77,7 +75,6 @@ struct ContextTests {
             #expect(sanitized.promptBlock == nil)
         }
 
-        // Case-insensitive bundle check and AXSecureTextField role/subrole blocking.
         #expect(ContextSanitizer.isBlocked(bundleID: "com.apple.passwords", role: nil, subrole: nil))
         #expect(ContextSanitizer.isBlocked(bundleID: "com.apple.Safari", role: "AXSecureTextField", subrole: nil))
         #expect(ContextSanitizer.isBlocked(bundleID: "com.apple.Safari", role: "AXTextField", subrole: "AXSecureTextField"))
@@ -96,10 +93,7 @@ struct ContextTests {
         #expect(secureSanitized == .empty)
     }
 
-    // MARK: - Secret Redaction
-
     @Test func redactSecretsStripsAPIKeysAuthHeadersAssignmentsAndCardNumbers() {
-        // Construct realistic secret shapes dynamically so no raw credential literal exists in tracked source.
         let openaiKey = "sk-" + "proj-" + String(repeating: "a", count: 24)
         let anthropicKey = "sk-" + "ant-api03-" + String(repeating: "B", count: 22)
         let tavilyKey = "tvly-" + "dev-" + String(repeating: "x", count: 18)
@@ -117,7 +111,6 @@ struct ContextTests {
             #expect(redacted == "token is [REDACTED] done")
         }
 
-        // Auth headers (without breaking normal English prose).
         let bearerToken = "eyJhbGciOiJIUzI1NiJ9." + "payload123456"
         let basicToken = "YWRtaW46cGFzc3dvcmQ="
         #expect(ContextSanitizer.redactSecrets("Authorization: Bearer \(bearerToken)") == "Authorization: Bearer [REDACTED]")
@@ -125,7 +118,6 @@ struct ContextTests {
         #expect(ContextSanitizer.redactSecrets("Basic authentication is enabled") == "Basic authentication is enabled")
         #expect(ContextSanitizer.redactSecrets("Bearer authentication uses headers") == "Bearer authentication uses headers")
 
-        // Key-value assignments (quoted, unquoted, JSON, and idempotent over already-redacted API key).
         let assigned = ContextSanitizer.redactSecrets(
             #"password=hunter2 api_key: "super_secret_val" clientSecret='my_sec' OPENAI_API_KEY=\#(openaiKey)"#
         )
@@ -139,7 +131,6 @@ struct ContextTests {
         #expect(assigned.contains("clientSecret='[REDACTED]'"))
         #expect(assigned.contains("OPENAI_API_KEY=[REDACTED]"))
 
-        // 16-digit card numbers (hyphen, space, contiguous), leaving 15/17-digit numbers alone.
         let cardText = "Cards: 4111-2222-3333-4444 and 5500 1111 2222 3333 and 4000123456789012, id=123456789012345"
         let cardRedacted = ContextSanitizer.redactSecrets(cardText)
         #expect(!cardRedacted.contains("4111"))
@@ -147,7 +138,6 @@ struct ContextTests {
         #expect(!cardRedacted.contains("4000123456789012"))
         #expect(cardRedacted.contains("123456789012345"))
 
-        // Redacted placeholders never leak into extracted entities.
         let sanitized = ContextSanitizer.sanitize(
             appName: "Cursor",
             bundleID: "com.todesktop.230313mzl4w4u92",
@@ -162,8 +152,6 @@ struct ContextTests {
         #expect(!sanitized.entities.contains("REDACTED"))
         #expect(!sanitized.entities.contains(openaiKey))
     }
-
-    // MARK: - Length Caps & Domain Stripping
 
     @Test func sanitizeCapsLengthsTowardCaretAndStripsURLToBareHost() {
         let longTitle = String(repeating: "T", count: 150) + "\nSecond line"
@@ -212,8 +200,6 @@ struct ContextTests {
         #expect(whitespaceOnly.visibleText == nil)
     }
 
-    // MARK: - Entity Extraction
-
     @Test func extractEntitiesCapturesHighSignalTermsDeduplicatesAndCapsAt12() {
         let sample = """
         Hello World THE AND TODO EMPTY REDACTED real-time
@@ -235,9 +221,7 @@ struct ContextTests {
         #expect(entities.contains("API"))
         #expect(entities.contains("MLX"))
 
-        // Case-insensitive dedupe: "whisperkit" is skipped after "WhisperKit".
         #expect(entities.filter { $0.lowercased() == "whisperkit" }.count == 1)
-        // Stopwords, plain words, and email domains are excluded.
         #expect(!entities.contains("THE"))
         #expect(!entities.contains("TODO"))
         #expect(!entities.contains("REDACTED"))
@@ -245,8 +229,6 @@ struct ContextTests {
         #expect(!entities.contains("real-time"))
         #expect(!entities.contains("@example.com"))
     }
-
-    // MARK: - Prompt Block & Prefix Cache Preservation
 
     @Test func promptBlockRendersOnlyNonEmptyFieldsAndNeutralizesTagBreakout() {
         #expect(ActiveContext.empty.promptBlock == nil)
@@ -290,7 +272,6 @@ struct ContextTests {
         let withEmptyContext = PromptContext(spokenLanguage: .chinese, profile: "macOS engineer", tone: "concise",
                                              terms: ["SaidDone"], activeContext: .empty)
 
-        // Polish
         let polishBase = Polish.prompt("context probe", base)
         let polishWith = Polish.prompt("context probe", withContext)
         let polishEmpty = Polish.prompt("context probe", withEmptyContext)
@@ -299,14 +280,12 @@ struct ContextTests {
         #expect(polishWith.user.contains("</context>\n\n<transcription>\ncontext probe\n</transcription>"))
         #expect(polishEmpty == polishBase)
 
-        // Translate
         let translateBase = Translate.prompt("发一下版本", to: .english, base)
         let translateWith = Translate.prompt("发一下版本", to: .english, withContext)
         #expect(translateWith.system == translateBase.system)
         #expect(translateWith.user.hasPrefix("<context>\n"))
         #expect(translateWith.user.contains("</context>\n\n<transcription>\n发一下版本\n</transcription>"))
 
-        // Ask
         let askBase = Ask.prompt(request: "explain this", selection: "let x = 1", base)
         let askWith = Ask.prompt(request: "explain this", selection: "let x = 1", withContext)
         #expect(askWith.system == askBase.system)
@@ -315,27 +294,32 @@ struct ContextTests {
         #expect(askWith.user.contains("<selection>\nlet x = 1\n</selection>"))
     }
 
-    // MARK: - Preferences Compatibility
-
     @Test func preferencesDecodePreservesBackwardsCompatibilityAndRoundTripsScreenContext() throws {
         let legacyJSON = #"{"sounds": false, "translationTarget": "ja"}"#
         let decoded = Preferences.decode(Data(legacyJSON.utf8))
         #expect(decoded.sounds == false)
         #expect(decoded.screenContext == .cursor)
         #expect(decoded.shareContextWithCloud == true)
+        #expect(decoded.allowsScreenContext == true)
 
         let corruptJSON = #"{"screenContext": "invalid_mode", "shareContextWithCloud": false}"#
         let partial = Preferences.decode(Data(corruptJSON.utf8))
         #expect(partial.screenContext == .cursor)
         #expect(partial.shareContextWithCloud == false)
+        #expect(partial.allowsScreenContext == false)
 
         var custom = Preferences()
         custom.screenContext = .window
         custom.shareContextWithCloud = false
         #expect(Preferences.decode(try JSONEncoder().encode(custom)) == custom)
-    }
+        #expect(custom.allowsScreenContext == false)
 
-    // MARK: - Pipeline Integration
+        custom.ai = .qwen(.qwen3_4B)
+        #expect(custom.allowsScreenContext == true)
+
+        custom.screenContext = .off
+        #expect(custom.allowsScreenContext == false)
+    }
 
     @Test func pipelineResolvesContextBeforeASRAndMergesEntitiesAfterDictionaryTerms() async throws {
         var lexicon = Lexicon()
@@ -372,7 +356,6 @@ struct ContextTests {
         #expect(result.output == .insert("Update ContextProbe in WhisperKit."))
         #expect(events.values == ["resolveContext", "transcribe"])
 
-        // Dictionary terms come first; duplicate "whisperkit" is skipped so "WhisperKit" keeps priority.
         let vocab = try #require(transcriber.receivedHints.first?.vocabulary)
         #expect(vocab == ["SaidDone", "WhisperKit", "ContextProbe", "ScreenContextMode"]
                 || vocab == ["WhisperKit", "SaidDone", "ContextProbe", "ScreenContextMode"])
@@ -380,7 +363,6 @@ struct ContextTests {
         #expect(vocab.prefix(2).contains("SaidDone"))
         #expect(Array(vocab.dropFirst(2)) == ["ContextProbe", "ScreenContextMode"])
 
-        // Chat prompt places <context> in user and keeps system byte-identical to a context-free run.
         let withCtxPrompt = try #require(chat.prompts.first)
         #expect(withCtxPrompt.user.hasPrefix("<context>\n"))
         #expect(withCtxPrompt.user.contains("window: ContextProbe.swift"))

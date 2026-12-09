@@ -1,5 +1,4 @@
 import AppKit
-import AVFoundation
 import Foundation
 import os
 import SaidDoneCore
@@ -45,6 +44,57 @@ struct ContextProbeTests {
         }
     }
 
+    private struct MockAXReader: AXContextReader {
+        var isTrusted: Bool = true
+        var focused: MockAXNode?
+        var focusedWindowNode: MockAXNode?
+        var browserURLValue: String?
+        var onFocused: (() -> Void)?
+        var onBrowserURL: (() -> Void)?
+        var onValueRead: ((MockAXNode) -> Void)?
+        var onRangeRead: ((MockAXNode, CFRange) -> Void)?
+        var onRoleRead: ((MockAXNode) -> Void)?
+
+        func focusedElement() -> MockAXNode? {
+            onFocused?()
+            return focused
+        }
+
+        func focusedWindow() -> MockAXNode? { focusedWindowNode }
+
+        func browserURL() -> String? {
+            onBrowserURL?()
+            return browserURLValue
+        }
+
+        func role(of node: MockAXNode) -> String? {
+            onRoleRead?(node)
+            return node.role
+        }
+
+        func subrole(of node: MockAXNode) -> String? { node.subrole }
+        func selectedRange(of node: MockAXNode) -> CFRange? { node.selectedRange }
+        func numberOfCharacters(of node: MockAXNode) -> Int? { node.numberOfCharacters ?? node.value?.utf16.count }
+
+        func string(of node: MockAXNode, for range: CFRange) -> String? {
+            onRangeRead?(node, range)
+            guard node.supportsForRange, let text = node.value else { return nil }
+            let ns = text as NSString
+            guard range.location >= 0, range.length >= 0, range.location + range.length <= ns.length else { return nil }
+            return ns.substring(with: NSRange(location: range.location, length: range.length))
+        }
+
+        func value(of node: MockAXNode) -> String? {
+            onValueRead?(node)
+            return node.value
+        }
+
+        func window(of node: MockAXNode) -> MockAXNode? { node.window }
+        func title(of node: MockAXNode) -> String? { node.title }
+        func children(of node: MockAXNode) -> [MockAXNode] { node.children }
+        func isSameNode(_ lhs: MockAXNode, _ rhs: MockAXNode) -> Bool { lhs === rhs }
+    }
+
     private func runCapture(
         appName: String? = "Cursor",
         bundleID: String? = "com.todesktop.cursor",
@@ -66,41 +116,20 @@ struct ContextProbeTests {
             appName: appName,
             bundleID: bundleID,
             mode: mode,
+            reader: MockAXReader(
+                isTrusted: isTrusted,
+                focused: focused,
+                focusedWindowNode: focusedWindow,
+                browserURLValue: browserURL,
+                onFocused: onFocused,
+                onBrowserURL: onBrowserURL,
+                onValueRead: onValueRead,
+                onRangeRead: onRangeRead,
+                onRoleRead: onRoleRead
+            ),
             maxNodes: maxNodes,
             budget: budget,
-            now: now,
-            isTrusted: { isTrusted },
-            focusedElement: {
-                onFocused?()
-                return focused
-            },
-            focusedWindow: { focusedWindow },
-            browserURL: {
-                onBrowserURL?()
-                return browserURL
-            },
-            role: {
-                onRoleRead?($0)
-                return $0.role
-            },
-            subrole: { $0.subrole },
-            selectedRange: { $0.selectedRange },
-            numberOfCharacters: { $0.numberOfCharacters ?? $0.value?.utf16.count },
-            stringForRange: { node, range in
-                onRangeRead?(node, range)
-                guard node.supportsForRange, let text = node.value else { return nil }
-                let ns = text as NSString
-                guard range.location >= 0, range.length >= 0, range.location + range.length <= ns.length else { return nil }
-                return ns.substring(with: NSRange(location: range.location, length: range.length))
-            },
-            valueString: { node in
-                onValueRead?(node)
-                return node.value
-            },
-            window: { $0.window },
-            title: { $0.title },
-            children: { $0.children },
-            isSameNode: { $0 === $1 }
+            now: now
         )
     }
 
@@ -143,7 +172,6 @@ struct ContextProbeTests {
     }
 
     @Test func boundedCaretSlicingUsesForRangeOnHugeDocsAndFallsBackOnlyUnder4000Chars() {
-        // 1. Huge 10,000-char doc with forRange supported: reads exact bounded slices and NEVER calls AXValue.
         let prefix = String(repeating: "x", count: 5_000) + "We need ContextProbe "
         let selection = "REPLACE_ME"
         let suffix = " right away." + String(repeating: "y", count: 5_000)
@@ -178,7 +206,6 @@ struct ContextProbeTests {
         #expect(hugeCtx.windowTitle == "ContextProbe.swift — SaidDone")
         #expect(hugeCtx.entities.contains("ContextProbe"))
 
-        // 2. Small doc (<= 4_000 chars) where forRange returns nil: falls back to AXValue once and slices safely.
         let smallText = "Ship 😀 WhisperKit now."
         let smallCaret = ("Ship 😀 " as NSString).length
         let smallField = MockAXNode(
@@ -198,7 +225,6 @@ struct ContextProbeTests {
         #expect(smallCtx.textBeforeCaret == "Ship 😀 ")
         #expect(smallCtx.textAfterCaret == "WhisperKit now.")
 
-        // 3. Huge doc (> 4_000 chars) where forRange returns nil: must NOT fall back to AXValue!
         let unsupportedHuge = MockAXNode(
             role: "AXTextArea",
             value: hugeText,
@@ -258,7 +284,6 @@ struct ContextProbeTests {
         let staticLabels = (1...60).map { i in
             MockAXNode(id: "msg-\(i)", role: "AXStaticText", value: "Message_\(i)")
         }
-        // Place focused and secure nodes near the tail so the bounded walk actually encounters and skips them.
         let container = MockAXNode(role: "AXGroup", children: staticLabels.dropLast(2) + [focusedInput, secureChild] + staticLabels.suffix(2))
         let window = MockAXNode(role: "AXWindow", title: "Team Chat", children: [container])
         focusedInput.window = window
@@ -275,14 +300,10 @@ struct ContextProbeTests {
             }
         )
 
-        // Visited count is strictly capped by maxNodes = 40 (never walks all 62 children).
         #expect(visitedNodes <= 40)
-        // Focused draft stays in before_cursor and is NOT duplicated into visible_window.
         #expect(ctx.textBeforeCaret == "FOCUSED_DRAFT_ONLY")
         #expect(ctx.visibleText?.contains("FOCUSED_DRAFT_ONLY") == false)
-        // Secure child text is strictly skipped.
         #expect(ctx.visibleText?.contains("TOP_SECRET_PASSWORD_CHILD") == false)
-        // Recent messages from the tail of the list are captured.
         #expect(ctx.visibleText?.contains("Message_60") == true)
     }
 
@@ -298,7 +319,6 @@ struct ContextProbeTests {
             budget: .milliseconds(20),
             now: {
                 defer { tick += 1 }
-                // First call sets deadline = base + 20ms; third call jumps past deadline after 1 node.
                 return tick <= 1 ? base : base.advanced(by: .milliseconds(25))
             },
             focused: focused
@@ -309,40 +329,6 @@ struct ContextProbeTests {
 
 @MainActor
 struct DictationContextWiringTests {
-    private final class ControllableBackend: RecorderBackend, @unchecked Sendable {
-        struct StartCall: Sendable {
-            let generation: Int
-            let capture: Capture
-            let continuation: CheckedContinuation<BackendStartOutcome, Never>
-        }
-
-        private let state = OSAllocatedUnfairLock(initialState: [StartCall]())
-
-        func cancelUpTo(_ generation: Int) {}
-        func stop(generation: Int) {}
-
-        func start(generation: Int, device: String?, bluetooth: Bool, keep: Bool, capture: Capture,
-                   onCaptureLost: @escaping @Sendable (Int) -> Void) async -> BackendStartOutcome {
-            await withCheckedContinuation { continuation in
-                state.withLock {
-                    $0.append(StartCall(generation: generation, capture: capture, continuation: continuation))
-                }
-            }
-        }
-
-        var pendingCount: Int { state.withLock(\.count) }
-
-        @discardableResult
-        func resolveNext(with outcome: BackendStartOutcome) -> StartCall? {
-            let call = state.withLock { calls -> StartCall? in
-                guard !calls.isEmpty else { return nil }
-                return calls.removeFirst()
-            }
-            call?.continuation.resume(returning: outcome)
-            return call
-        }
-    }
-
     private struct ProbeRecord: Sendable {
         var calls: [ScreenContextMode] = []
         var cancelledCount = 0
@@ -354,7 +340,7 @@ struct DictationContextWiringTests {
         localAI: Bool = false,
         inserter: Inserter? = nil,
         probe: @escaping Dictation.ContextCapture
-    ) throws -> (dictation: Dictation, backend: ControllableBackend, recorder: Recorder) {
+    ) throws -> (dictation: Dictation, backend: TestRecorderBackend, recorder: Recorder) {
         let folder = FileManager.default.temporaryDirectory.appending(path: "SaidDoneContextTests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let files = ModelFiles(root: folder)
@@ -383,7 +369,7 @@ struct DictationContextWiringTests {
         let setup = SetupStatus(settings: settings, vault: vault, library: library, permissions: permissions)
         let history = HistoryStore(folder: folder.appending(path: "history"))
         let dictionary = DictionaryStore(url: folder.appending(path: "dictionary.json"))
-        let backend = ControllableBackend()
+        let backend = TestRecorderBackend()
         let recorder = Recorder(backend: backend, isAuthorized: { true }, observeDevices: false)
         let resolvedInserter = inserter ?? Inserter(
             pasteboard: NSPasteboard(name: .init("ContextWiring-\(UUID().uuidString)")),
@@ -405,14 +391,6 @@ struct DictationContextWiringTests {
         return (dictation, backend, recorder)
     }
 
-    private func waitUntil(timeoutMs: Int = 1_000, _ condition: () -> Bool) async {
-        let steps = max(1, timeoutMs / 5)
-        for _ in 0..<steps {
-            if condition() { return }
-            try? await Task.sleep(for: .milliseconds(5))
-        }
-    }
-
     @Test func contextCaptureRespectsOffAndCloudPrivacyToggle() async throws {
         let record = OSAllocatedUnfairLock(initialState: ProbeRecord())
         let probe: Dictation.ContextCapture = { _, _, _, mode in
@@ -420,30 +398,27 @@ struct DictationContextWiringTests {
             return ActiveContext(appName: "Cursor")
         }
 
-        // 1. Off: never starts context capture.
         let offHarness = try makeHarness(mode: .off, shareWithCloud: true, probe: probe)
         offHarness.dictation.start(.dictation)
         await waitUntil { offHarness.backend.pendingCount == 1 }
         offHarness.dictation.cancel()
         #expect(record.withLock(\.calls).isEmpty)
 
-        // 2. Cloud AI with shareContextWithCloud = false: never starts context capture.
         let privateCloud = try makeHarness(mode: .cursor, shareWithCloud: false, localAI: false, probe: probe)
         privateCloud.dictation.start(.dictation)
         await waitUntil { privateCloud.backend.pendingCount == 1 }
         privateCloud.dictation.cancel()
         #expect(record.withLock(\.calls).isEmpty)
 
-        // 3. Local AI with shareContextWithCloud = false: still captures context on-device.
         let localHarness = try makeHarness(mode: .window, shareWithCloud: false, localAI: true, probe: probe)
-        if localHarness.dictation.phase == .idle {
-            localHarness.dictation.start(.dictation)
-            // On builds without Metal shaders, local AI is blocked at setup.recordingBlocker; only assert when allowed.
-            if localHarness.dictation.notice == nil {
-                await waitUntil { !record.withLock(\.calls).isEmpty }
-                #expect(record.withLock(\.calls) == [.window])
-                localHarness.dictation.cancel()
-            }
+        localHarness.dictation.start(.dictation)
+        if Engines.canRunOnDeviceAI {
+            await waitUntil { !record.withLock(\.calls).isEmpty }
+            #expect(record.withLock(\.calls) == [.window])
+            localHarness.dictation.cancel()
+        } else {
+            #expect(localHarness.dictation.notice == .setupNeeded(.onDeviceAIUnavailable))
+            #expect(record.withLock(\.calls).isEmpty)
         }
     }
 
@@ -459,7 +434,6 @@ struct DictationContextWiringTests {
             return .empty
         }
 
-        // 1. Discard recording cancels context task.
         let harness = try makeHarness(mode: .cursor, shareWithCloud: true, probe: slowProbe)
         harness.dictation.start(.dictation)
         await waitUntil { record.withLock(\.calls).count == 1 }
@@ -467,7 +441,6 @@ struct DictationContextWiringTests {
         await waitUntil { record.withLock(\.cancelledCount) == 1 }
         #expect(record.withLock(\.cancelledCount) == 1)
 
-        // 2. Ending a silent recording drops the job and cancels the context task.
         harness.dictation.start(.dictation)
         await waitUntil { record.withLock(\.calls).count == 2 && harness.backend.pendingCount == 1 }
         harness.backend.resolveNext(with: .started)
@@ -504,15 +477,7 @@ struct DictationContextWiringTests {
         let startCall = try #require(harness.backend.resolveNext(with: .started))
         await waitUntil { harness.recorder.state == .recording }
 
-        // Append audible speech so end() enters Ask selection wait rather than dropping on silence.
-        let format = try #require(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false))
-        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16_000))
-        buffer.frameLength = 16_000
-        if let ptr = buffer.floatChannelData?[0] {
-            for i in 0..<16_000 { ptr[i] = Float(sin(Double(i) * 0.05) * 0.4) }
-        }
-        startCall.capture.append(buffer)
-
+        appendSpeech(to: startCall.capture)
         harness.dictation.finish()
         harness.dictation.cancel()
         await waitUntil { record.withLock(\.cancelledCount) == 1 && !harness.dictation.isBusy }

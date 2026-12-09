@@ -2,8 +2,68 @@ import ApplicationServices
 import Foundation
 import SaidDoneCore
 
-/// Off-main Accessibility reader for surrounding cursor and window context.
-/// Requires no Screen Recording permission and enforces password-manager / secure-field blocks at the boundary.
+protocol AXContextReader {
+    associatedtype Node
+    var isTrusted: Bool { get }
+    func focusedElement() -> Node?
+    func focusedWindow() -> Node?
+    func browserURL() -> String?
+    func role(of node: Node) -> String?
+    func subrole(of node: Node) -> String?
+    func selectedRange(of node: Node) -> CFRange?
+    func numberOfCharacters(of node: Node) -> Int?
+    func string(of node: Node, for range: CFRange) -> String?
+    func value(of node: Node) -> String?
+    func window(of node: Node) -> Node?
+    func title(of node: Node) -> String?
+    func children(of node: Node) -> [Node]
+    func isSameNode(_ lhs: Node, _ rhs: Node) -> Bool
+}
+
+struct LiveAXContextReader: AXContextReader {
+    let bundleID: String?
+    let pid: pid_t?
+
+    var isTrusted: Bool { AXIsProcessTrusted() }
+
+    func focusedElement() -> AXUIElement? {
+        Inserter.focusedElementEnablingManualAXIfNeeded(pid: pid)
+    }
+
+    func focusedWindow() -> AXUIElement? {
+        guard let pid else { return nil }
+        return Inserter.elementAttribute(AXUIElementCreateApplication(pid), kAXFocusedWindowAttribute as String)
+    }
+
+    func browserURL() -> String? {
+        guard BrowserSite.isSupportedBrowser(bundleID) else { return nil }
+        return BrowserSite.urlOffMain(frontmost: bundleID, pid: pid)
+    }
+
+    func role(of node: AXUIElement) -> String? { Inserter.string(node, kAXRoleAttribute as String) }
+    func subrole(of node: AXUIElement) -> String? { Inserter.string(node, kAXSubroleAttribute as String) }
+    func selectedRange(of node: AXUIElement) -> CFRange? { Inserter.selectedTextRange(node) }
+    func numberOfCharacters(of node: AXUIElement) -> Int? { Inserter.int(node, kAXNumberOfCharactersAttribute as String) }
+    func string(of node: AXUIElement, for range: CFRange) -> String? { Inserter.string(node, forRange: range) }
+    func value(of node: AXUIElement) -> String? { Inserter.string(node, kAXValueAttribute as String) }
+    func window(of node: AXUIElement) -> AXUIElement? { Inserter.elementAttribute(node, kAXWindowAttribute as String) }
+    func title(of node: AXUIElement) -> String? { Inserter.string(node, kAXTitleAttribute as String) }
+    func isSameNode(_ lhs: AXUIElement, _ rhs: AXUIElement) -> Bool { CFEqual(lhs, rhs) }
+
+    func children(of node: AXUIElement) -> [AXUIElement] {
+        guard let raw = Inserter.rawAttribute(node, kAXChildrenAttribute as String) as? [AnyObject] else {
+            return []
+        }
+        let slice = raw.suffix(ContextProbe.windowWalkMaxNodes)
+        var result: [AXUIElement] = []
+        result.reserveCapacity(slice.count)
+        for item in slice where CFGetTypeID(item) == AXUIElementGetTypeID() {
+            result.append(item as! AXUIElement)
+        }
+        return result
+    }
+}
+
 enum ContextProbe {
     static let beforeCaretLimit = ContextSanitizer.maxBeforeCaretLength
     static let afterCaretLimit = ContextSanitizer.maxAfterCaretLength
@@ -26,76 +86,43 @@ enum ContextProbe {
             appName: appName,
             bundleID: bundleID,
             mode: mode,
-            isTrusted: { AXIsProcessTrusted() },
-            focusedElement: { Inserter.focusedElementEnablingManualAXIfNeeded(pid: pid) },
-            focusedWindow: {
-                guard let pid else { return nil }
-                let app = AXUIElementCreateApplication(pid)
-                return Inserter.elementAttribute(app, kAXFocusedWindowAttribute as String)
-            },
-            browserURL: {
-                guard BrowserSite.isSupportedBrowser(bundleID) else { return nil }
-                return BrowserSite.urlOffMain(frontmost: bundleID, pid: pid)
-            },
-            role: { Inserter.string($0, kAXRoleAttribute as String) },
-            subrole: { Inserter.string($0, kAXSubroleAttribute as String) },
-            selectedRange: { Inserter.selectedTextRange($0) },
-            numberOfCharacters: { Inserter.int($0, kAXNumberOfCharactersAttribute as String) },
-            stringForRange: { Inserter.string($0, forRange: $1) },
-            valueString: { Inserter.string($0, kAXValueAttribute as String) },
-            window: { Inserter.elementAttribute($0, kAXWindowAttribute as String) },
-            title: { Inserter.string($0, kAXTitleAttribute as String) },
-            children: { Self.children(of: $0) },
-            isSameNode: { CFEqual($0, $1) }
+            reader: LiveAXContextReader(bundleID: bundleID, pid: pid)
         )
     }
 
-    nonisolated static func capture<Node>(
+    nonisolated static func capture<R: AXContextReader>(
         appName: String?,
         bundleID: String?,
         mode: ScreenContextMode,
+        reader: R,
         maxNodes: Int = windowWalkMaxNodes,
         budget: Duration = windowWalkBudget,
-        now: () -> ContinuousClock.Instant = { ContinuousClock.now },
-        isTrusted: () -> Bool,
-        focusedElement: () -> Node?,
-        focusedWindow: () -> Node? = { nil },
-        browserURL: () -> String?,
-        role: (Node) -> String?,
-        subrole: (Node) -> String?,
-        selectedRange: (Node) -> CFRange?,
-        numberOfCharacters: (Node) -> Int?,
-        stringForRange: (Node, CFRange) -> String?,
-        valueString: (Node) -> String?,
-        window: (Node) -> Node?,
-        title: (Node) -> String?,
-        children: (Node) -> [Node],
-        isSameNode: (Node, Node) -> Bool
+        now: () -> ContinuousClock.Instant = { ContinuousClock.now }
     ) -> ActiveContext {
         guard mode != .off,
-              isTrusted(),
+              reader.isTrusted,
               !ContextSanitizer.isBlocked(bundleID: bundleID, role: nil, subrole: nil)
         else { return .empty }
 
-        let focused = focusedElement()
+        let focused = reader.focusedElement()
         var textBefore: String?
         var textAfter: String?
 
         if let focused {
-            let focusedRole = role(focused)
-            let focusedSubrole = subrole(focused)
+            let focusedRole = reader.role(of: focused)
+            let focusedSubrole = reader.subrole(of: focused)
             if ContextSanitizer.isBlocked(bundleID: bundleID, role: focusedRole, subrole: focusedSubrole) {
                 return .empty
             }
 
-            let docLen = numberOfCharacters(focused)
-            if let range = selectedRange(focused), range.location >= 0, range.length >= 0 {
+            let docLen = reader.numberOfCharacters(of: focused)
+            if let range = reader.selectedRange(of: focused), range.location >= 0, range.length >= 0 {
                 let loc = range.location
                 let selLen = range.length
                 let beforeStart = max(0, loc - beforeCaretLimit)
                 let beforeLen = loc - beforeStart
                 if beforeLen > 0 {
-                    textBefore = stringForRange(focused, CFRange(location: beforeStart, length: beforeLen))
+                    textBefore = reader.string(of: focused, for: CFRange(location: beforeStart, length: beforeLen))
                 }
 
                 var afterStart = loc + selLen
@@ -105,14 +132,14 @@ enum ContextProbe {
                     let afterEnd = min(docLen, afterStart + afterCaretLimit)
                     afterLen = max(0, afterEnd - afterStart)
                     if afterLen > 0 {
-                        textAfter = stringForRange(focused, CFRange(location: afterStart, length: afterLen))
+                        textAfter = reader.string(of: focused, for: CFRange(location: afterStart, length: afterLen))
                     }
                 }
 
                 let needBefore = beforeLen > 0 && textBefore == nil
                 let needAfter = afterLen > 0 && textAfter == nil
                 if (needBefore || needAfter), let docLen, docLen <= fallbackFullValueLimit,
-                   let full = valueString(focused) {
+                   let full = reader.value(of: focused) {
                     if needBefore {
                         textBefore = utf16Slice(full, start: beforeStart, end: loc)
                     }
@@ -122,30 +149,23 @@ enum ContextProbe {
                 }
             } else if let docLen, docLen > 0, docLen <= fallbackFullValueLimit,
                       focusedRole != "AXWindow", focusedRole != "AXApplication" {
-                textBefore = valueString(focused)
+                textBefore = reader.value(of: focused)
             }
         }
 
-        let activeWindow = focused.flatMap(window) ?? focusedWindow()
-        let windowTitle = activeWindow.flatMap(title)
-        let siteURL = browserURL()
+        let activeWindow = focused.flatMap(reader.window(of:)) ?? reader.focusedWindow()
+        let windowTitle = activeWindow.flatMap(reader.title(of:))
+        let siteURL = reader.browserURL()
 
         var visibleText: String?
         if mode == .window, let activeWindow {
             visibleText = collectVisibleText(
                 in: activeWindow,
                 excluding: focused,
+                reader: reader,
                 maxNodes: maxNodes,
                 budget: budget,
-                now: now,
-                role: role,
-                subrole: subrole,
-                numberOfCharacters: numberOfCharacters,
-                stringForRange: stringForRange,
-                valueString: valueString,
-                title: title,
-                children: children,
-                isSameNode: isSameNode
+                now: now
             )
         }
 
@@ -161,26 +181,17 @@ enum ContextProbe {
         )
     }
 
-    // MARK: - Private
-
-    private nonisolated static func collectVisibleText<Node>(
-        in root: Node,
-        excluding focused: Node?,
+    private nonisolated static func collectVisibleText<R: AXContextReader>(
+        in root: R.Node,
+        excluding focused: R.Node?,
+        reader: R,
         maxNodes: Int,
         budget: Duration,
-        now: () -> ContinuousClock.Instant,
-        role: (Node) -> String?,
-        subrole: (Node) -> String?,
-        numberOfCharacters: (Node) -> Int?,
-        stringForRange: (Node, CFRange) -> String?,
-        valueString: (Node) -> String?,
-        title: (Node) -> String?,
-        children: (Node) -> [Node],
-        isSameNode: (Node, Node) -> Bool
+        now: () -> ContinuousClock.Instant
     ) -> String? {
         guard maxNodes > 0 else { return nil }
         let deadline = now().advanced(by: budget)
-        var queue = Array(children(root).suffix(maxNodes))
+        var queue = Array(reader.children(of: root).suffix(maxNodes))
         var index = 0
         var visited = 0
         var snippets: [String] = []
@@ -190,23 +201,23 @@ enum ContextProbe {
             index += 1
             visited += 1
 
-            if let focused, isSameNode(node, focused) { continue }
-            let nodeRole = role(node)
-            let nodeSubrole = subrole(node)
+            if let focused, reader.isSameNode(node, focused) { continue }
+            let nodeRole = reader.role(of: node)
+            let nodeSubrole = reader.subrole(of: node)
             if ContextSanitizer.isBlocked(bundleID: nil, role: nodeRole, subrole: nodeSubrole) { continue }
             if let nodeRole, skippedContainerRoles.contains(nodeRole) { continue }
 
             if nodeRole == "AXStaticText" || nodeRole == "AXTextArea" {
                 let raw: String?
-                if nodeRole == "AXTextArea", let count = numberOfCharacters(node), count > fallbackFullValueLimit {
+                if nodeRole == "AXTextArea", let count = reader.numberOfCharacters(of: node), count > fallbackFullValueLimit {
                     let start = max(0, count - visibleTextLimit)
-                    raw = stringForRange(node, CFRange(location: start, length: count - start))
+                    raw = reader.string(of: node, for: CFRange(location: start, length: count - start))
                 } else {
-                    let value = valueString(node)
+                    let value = reader.value(of: node)
                     if let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         raw = value
                     } else if nodeRole == "AXStaticText" {
-                        raw = title(node)
+                        raw = reader.title(of: node)
                     } else {
                         raw = nil
                     }
@@ -219,7 +230,7 @@ enum ContextProbe {
                 }
             } else if visited < maxNodes {
                 let remaining = maxNodes - visited
-                let kids = children(node)
+                let kids = reader.children(of: node)
                 if !kids.isEmpty {
                     queue.append(contentsOf: kids.suffix(remaining))
                 }
@@ -228,19 +239,6 @@ enum ContextProbe {
 
         guard !snippets.isEmpty else { return nil }
         return snippets.joined(separator: "\n")
-    }
-
-    private nonisolated static func children(of element: AXUIElement) -> [AXUIElement] {
-        guard let raw = Inserter.rawAttribute(element, kAXChildrenAttribute as String) as? [AnyObject] else {
-            return []
-        }
-        var result: [AXUIElement] = []
-        let slice = raw.suffix(windowWalkMaxNodes)
-        result.reserveCapacity(slice.count)
-        for item in slice where CFGetTypeID(item) == AXUIElementGetTypeID() {
-            result.append(item as! AXUIElement)
-        }
-        return result
     }
 
     private nonisolated static func utf16Slice(_ string: String, start: Int, end: Int) -> String? {

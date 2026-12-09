@@ -13,7 +13,7 @@ struct StreamingDictationTests {
         let dictation: Dictation
         let history: HistoryStore
         let recorder: Recorder
-        let backend: MockRecorderBackend
+        let backend: TestRecorderBackend
         let transcriber: MockStreamingTranscriber
         let engines: Engines
         let pasteboard: NSPasteboard
@@ -57,7 +57,7 @@ struct StreamingDictationTests {
         let pasteboard = NSPasteboard(name: .init("StreamDictation-\(UUID().uuidString)"))
         let inserter = Inserter(pasteboard: pasteboard, isTrusted: { false })
         let answers = AnswerPanel(inserter: inserter)
-        let backend = MockRecorderBackend()
+        let backend = TestRecorderBackend()
         let recorder = Recorder(backend: backend, isAuthorized: { true }, observeDevices: false)
         let engines = Engines(
             files: ModelFiles(root: folder),
@@ -94,29 +94,7 @@ struct StreamingDictationTests {
     }
 
     private func appendSpeechChunks(to capture: Capture, seconds: Double, chunkFrames: Int = 1_600, amplitude: Float = 0.35) {
-        let total = Int(seconds * 16_000)
-        var offset = 0
-        while offset < total {
-            let count = min(chunkFrames, total - offset)
-            let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
-            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count))!
-            buffer.frameLength = AVAudioFrameCount(count)
-            if let ptr = buffer.floatChannelData?[0] {
-                for i in 0..<count {
-                    ptr[i] = Float(sin(Double(offset + i) * 0.05)) * amplitude
-                }
-            }
-            capture.append(buffer)
-            offset += count
-        }
-    }
-
-    private func waitUntil(timeoutMs: Int = 2_000, _ condition: () async -> Bool) async {
-        let steps = max(1, timeoutMs / 5)
-        for _ in 0..<steps {
-            if await condition() { return }
-            try? await Task.sleep(for: .milliseconds(5))
-        }
+        appendSpeech(to: capture, seconds: seconds, chunkFrames: chunkFrames, amplitude: amplitude)
     }
 
     @Test func chunksStreamLiveDuringRecordingAndHistoryKeepsFullAudio() async throws {
@@ -339,37 +317,6 @@ private final class MockStreamingTranscriber: StreamingTranscriber {
     func transcribe(_ audio: AudioSamples, hints: RecognitionHints) async throws(EngineError) -> String {
         state.withLock { $0.batchCalls += 1 }
         return batchText
-    }
-}
-
-private final class MockRecorderBackend: RecorderBackend {
-    struct StartCall: Sendable {
-        let generation: Int
-        let capture: Capture
-        let continuation: CheckedContinuation<BackendStartOutcome, Never>
-    }
-
-    private let state = OSAllocatedUnfairLock(initialState: [StartCall]())
-    var pendingCount: Int { state.withLock(\.count) }
-
-    func cancelUpTo(_ generation: Int) {}
-    func stop(generation: Int) {}
-
-    func start(generation: Int, device: String?, bluetooth: Bool, keep: Bool, capture: Capture,
-               onCaptureLost: @escaping @Sendable (Int) -> Void) async -> BackendStartOutcome {
-        await withCheckedContinuation { continuation in
-            state.withLock { $0.append(StartCall(generation: generation, capture: capture, continuation: continuation)) }
-        }
-    }
-
-    @discardableResult
-    func resolveNext(with outcome: BackendStartOutcome) -> StartCall? {
-        let call = state.withLock { calls -> StartCall? in
-            guard !calls.isEmpty else { return nil }
-            return calls.removeFirst()
-        }
-        call?.continuation.resume(returning: outcome)
-        return call
     }
 }
 

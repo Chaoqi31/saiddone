@@ -156,7 +156,6 @@ final class Dictation {
         /// The browser tab's address when known upfront (retry), or resolved concurrently via `siteTask` while ASR runs.
         let site: String?
         let siteTask: Task<String?, Never>?
-        /// Off-main screen/cursor context captured when recording began.
         let contextTask: Task<ActiveContext, Never>?
         /// Concurrent history row + audio persistence; always awaited before `history.close`.
         let historyOpenTask: Task<Void, Never>?
@@ -193,13 +192,14 @@ final class Dictation {
         self.contextProbe = contextProbe
         corrections = CorrectionWatcher { [weak self] in self?.learn($0) }
         answers.onCopiedFallback = { [weak self] in self?.show(.copied) }
+        answers.onUserClose = { [weak self] in self?.dismissStreamingAnswer() }
     }
 
     /// The single consumer of hotkey gestures, in order.
     func run(_ gestures: AsyncStream<Gesture>) async {
         for await gesture in gestures {
             if case .escape = gesture, !machine.isBusy {
-                answers.close()
+                answers.dismiss()
                 continue
             }
             raise(.gesture(gesture))
@@ -303,8 +303,9 @@ final class Dictation {
             if running?.id == id {
                 if streamingAnswerJobID == id {
                     streamingAnswerJobID = nil
-                    if answers.current?.isStreaming == true { answers.close() }
+                    if answers.current?.isStreaming == true { answers.dismiss() }
                 }
+                cancelled.insert(id)
                 running?.task.cancel()
             } else {
                 cancelled.insert(id)
@@ -322,14 +323,14 @@ final class Dictation {
             return show(.setupNeeded(issue))
         }
         notice = nil
-        answers.close()
+        answers.dismiss()
         corrections?.stop()
         // A microphone that vanishes mid-recording (AirPods in the case, a USB interface unplugged) ends the
         // recording with the speech already captured.
         recorder.onCaptureLost = { [weak self] in self?.raise(.finish) }
         if mode == .ask { captureSelection(for: id) }
         let beginPrefs = settings.prefs
-        if beginPrefs.screenContext != .off && (beginPrefs.ai.isLocal || beginPrefs.shareContextWithCloud) {
+        if beginPrefs.allowsScreenContext {
             startContextCapture(for: id, mode: beginPrefs.screenContext)
         } else {
             contextCapture?.task.cancel()
@@ -524,6 +525,7 @@ final class Dictation {
             jobs[id]?.siteTask?.cancel()
             jobs[id]?.contextTask?.cancel()
             jobs[id] = nil
+            cancelled.remove(id)
             if streamingAnswerJobID == id { streamingAnswerJobID = nil }
             running = nil
             stage = nil
@@ -550,7 +552,7 @@ final class Dictation {
         let jobApp = job.app
         let siteTask = job.siteTask
         let contextTask = job.contextTask
-        let allowContext = prefs.screenContext != .off && (prefs.ai.isLocal || prefs.shareContextWithCloud)
+        let allowContext = prefs.allowsScreenContext
         if !allowContext, siteTask == nil, personalization.toneBySite.isEmpty {
             contextTask?.cancel()
         }
@@ -644,13 +646,13 @@ final class Dictation {
             let wasStreamingAnswer = (streamingAnswerJobID == id)
             if wasStreamingAnswer { streamingAnswerJobID = nil }
             if cancelled.remove(id) != nil || Task.isCancelled {
-                if wasStreamingAnswer || answers.current?.isStreaming == true { answers.close() }
+                if wasStreamingAnswer || answers.current?.isStreaming == true { answers.dismiss() }
                 throw PipelineFailure(reason: .cancelled, stage: stage ?? .polishing, transcript: result.transcript)
             }
             transcript = result.transcript
             outcome = deliver(result.output, question: result.transcript, for: job)
             if wasStreamingAnswer, answers.current?.isStreaming == true {
-                answers.close()
+                answers.dismiss()
             }
             await job.historyOpenTask?.value
             if outcome.text != nil {
@@ -659,11 +661,12 @@ final class Dictation {
         } catch {
             if streamingAnswerJobID == id || answers.current?.isStreaming == true {
                 if streamingAnswerJobID == id { streamingAnswerJobID = nil }
-                answers.close()
+                answers.dismiss()
             }
+            let wasCancelled = cancelled.remove(id) != nil || Task.isCancelled || error.reason == .cancelled
             transcript = error.transcript
-            outcome = .failed(error.reason)
-            if error.reason != .cancelled {
+            outcome = .failed(wasCancelled ? .cancelled : error.reason)
+            if !wasCancelled {
                 if prefs.sounds { Sounds.failed.play() }
                 failedNotice = .failed(error.reason, entry: id, transcript: error.transcript)
             }
@@ -710,6 +713,15 @@ final class Dictation {
 
     static func aiBudget(for setup: EngineSetup, audio: Duration, request: Request) -> Duration {
         Budget.ai(local: setup.ai.engine.isLocal, audio: audio, request: request)
+    }
+
+    private func dismissStreamingAnswer() {
+        guard let id = streamingAnswerJobID else { return }
+        streamingAnswerJobID = nil
+        if running?.id == id {
+            cancelled.insert(id)
+            running?.task.cancel()
+        }
     }
 
     private func captureSelection(for id: RecordingID) {
@@ -839,6 +851,7 @@ final class AnswerPanel {
     var isVisible: Bool { current != nil }
 
     @ObservationIgnored var onCopiedFallback: (() -> Void)?
+    @ObservationIgnored var onUserClose: (() -> Void)?
     @ObservationIgnored private let inserter: Inserter
     @ObservationIgnored private var copiedResetTask: Task<Void, Never>?
 
@@ -861,6 +874,12 @@ final class AnswerPanel {
     }
 
     func close() {
+        let wasStreaming = current?.isStreaming == true
+        dismiss()
+        if wasStreaming { onUserClose?() }
+    }
+
+    func dismiss() {
         copiedResetTask?.cancel()
         copied = false
         current = nil
@@ -882,7 +901,7 @@ final class AnswerPanel {
     func insert() -> Inserter.Result? {
         guard let current, !current.isStreaming else { return nil }
         let result = inserter.paste(current.text)
-        close()
+        dismiss()
         if result == .copied { onCopiedFallback?() }
         return result
     }
