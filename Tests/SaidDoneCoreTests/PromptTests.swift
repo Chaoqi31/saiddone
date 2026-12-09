@@ -51,16 +51,27 @@ struct PromptTests {
         #expect(Reply.clean("<transcription>Hello.</transcription>") == "Hello.")
         #expect(Reply.clean("（空文本）") == "")
         #expect(Reply.clean("empty") == "")
+        #expect(Reply.clean("EMPTY") == "")
     }
 
     @Test func emptyReplyIsLegitimateOnlyForFillerOrASpokenCancel() {
         #expect(Polish.parse("", source: "嗯 那个 就是 呃") == .nothingSaid)
         #expect(Polish.parse("", source: "send email no wait cancel that") == .nothingSaid)
         #expect(Polish.parse("", source: "给小王发消息说明天开会 算了") == .nothingSaid)
+        #expect(Polish.parse("EMPTY", source: "明天早上开会，算了别发了") == .nothingSaid)
+        #expect(Polish.parse("EMPTY", source: "给客户发消息，算了不要发了") == .nothingSaid)
+        #expect(Polish.parse("EMPTY", source: "好啊") == .empty)
         #expect(Polish.parse("", source: "send the report tomorrow") == .empty)
         #expect(Polish.parse("", source: "明天见 不对 后天见") == .empty)
         #expect(Polish.parse("", source: "cancel that meeting tomorrow") == .empty)
         #expect(Polish.parse("Hi.", source: "嗯 算了") == .text("Hi."))
+    }
+
+    @Test func polishRulesStayConciseWithCoreSafetyContracts() {
+        #expect(Polish.rules.count < 2_600)
+        #expect(Polish.rules.contains("EMPTY"))
+        #expect(Polish.rules.contains("<transcription>"))
+        #expect(Polish.rules.contains("引导句"))
     }
 
     @Test func fillerDetection() {
