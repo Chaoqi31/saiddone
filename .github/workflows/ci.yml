@@ -16,6 +16,15 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: Check structure and hygiene
+        env:
+          SAIDDONE_REQUIRE_SHELLCHECK: "1"
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            brew install shellcheck
+          fi
+          scripts/check-structure.sh
+
       - name: Cache Swift packages and build artifacts
         uses: actions/cache@v4
         with:
