@@ -22,6 +22,18 @@ struct AudioTests {
         #expect(readU32(40) == UInt32(8 * 2))
         let encoded = (0..<8).map { readI16(44 + $0 * 2) }
         #expect(encoded == [0, 16383, -16383, 32767, -32767, 32767, -32767, 0])
+
+        // Multi-chunk WAV (>4096 samples) with NaN in second chunk matches scalar reference bit-for-bit.
+        var multi = (0..<5003).map { Float(sin(Double($0) * 0.1)) * 1.2 }
+        multi[4200] = .nan
+        let multiWav = AudioSamples(samples: multi, sampleRate: 16_000).wavData()
+        #expect(multiWav.count == 44 + multi.count * 2)
+        for i in [0, 100, 4095, 4096, 4200, 5002] {
+            let s = multi[i]
+            let expected = Int16((s.isNaN ? 0 : max(-1, min(1, s))) * 32767)
+            let actual = multiWav.subdata(in: (44 + i * 2)..<(46 + i * 2)).withUnsafeBytes { $0.load(as: Int16.self).littleEndian }
+            #expect(actual == expected)
+        }
     }
 
     @Test func durationAndSilence() {

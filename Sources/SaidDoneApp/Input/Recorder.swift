@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import CoreAudio
 import Observation
@@ -574,6 +575,10 @@ final class Capture: @unchecked Sendable {
     init(keep: Bool, onLevel: @escaping @Sendable (Float) -> Void) {
         self.keep = keep
         self.onLevel = onLevel
+        if keep {
+            // Pre-size for 16 s of 16 kHz mono audio so typical utterances avoid repeated realloc+copy on the audio thread.
+            samples.reserveCapacity(Int(AudioSamples.targetSampleRate) * 16)
+        }
     }
 
     func reset(format: AVAudioFormat) {
@@ -594,13 +599,18 @@ final class Capture: @unchecked Sendable {
             if resampler == nil || format.sampleRate != sourceRate || format.channelCount != sourceChannels {
                 adopt(format)
             }
-            guard let chunk = resampler?.convert(buffer), !chunk.isEmpty else { return nil }
-            if keep { samples.append(contentsOf: chunk) }
-            // Instant attack, ~180 ms release: bars rise with speech and hold between syllables.
-            let rms = (chunk.reduce(0) { $0 + $1 * $1 } / Float(chunk.count)).squareRoot()
-            let seconds = Float(chunk.count) / Float(AudioSamples.targetSampleRate)
-            envelope += (rms - envelope) * (rms > envelope ? 1 : 1 - expf(-seconds / 0.18))
-            return min(1, (envelope * 6).squareRoot())
+            var computedLevel: Float?
+            resampler?.convert(buffer) { chunk in
+                guard !chunk.isEmpty, let base = chunk.baseAddress else { return }
+                if keep { samples.append(contentsOf: chunk) }
+                // Instant attack, ~180 ms release: bars rise with speech and hold between syllables.
+                var rms: Float = 0
+                vDSP_rmsqv(base, 1, &rms, vDSP_Length(chunk.count))
+                let seconds = Float(chunk.count) / Float(AudioSamples.targetSampleRate)
+                envelope += (rms - envelope) * (rms > envelope ? 1 : 1 - expf(-seconds / 0.18))
+                computedLevel = min(1, (envelope * 6).squareRoot())
+            }
+            return computedLevel
         }
         if let level { onLevel(level) }
     }
@@ -615,5 +625,11 @@ final class Capture: @unchecked Sendable {
     /// carries no isolation check.
     func tap(_ buffer: AVAudioPCMBuffer, _ time: AVAudioTime) { append(buffer) }
 
-    func take() -> [Float] { lock.withLock { samples } }
+    func take() -> [Float] {
+        lock.withLock {
+            var out: [Float] = []
+            swap(&out, &samples)
+            return out
+        }
+    }
 }

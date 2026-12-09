@@ -48,6 +48,8 @@ public enum AudioCodec {
 public final class Resampler {
     private let converter: AVAudioConverter
     private let target: AVAudioFormat
+    private var scratchOutput: AVAudioPCMBuffer?
+    private let pending = Pending()
 
     public init?(from source: AVAudioFormat) {
         guard let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: AudioSamples.targetSampleRate,
@@ -61,13 +63,29 @@ public final class Resampler {
 
     /// `last` flushes the converter; the resampler is spent afterwards.
     public func convert(_ buffer: AVAudioPCMBuffer, last: Bool = false) -> [Float] {
+        var result: [Float] = []
+        convert(buffer, last: last) { ptr in
+            result = Array(ptr)
+        }
+        return result
+    }
+
+    /// Zero-copy conversion into a reusable scratch buffer, handing the resampled samples to `consume`.
+    public func convert(_ buffer: AVAudioPCMBuffer, last: Bool = false, consume: (UnsafeBufferPointer<Float>) -> Void) {
         let ratio = target.sampleRate / buffer.format.sampleRate
-        guard let output = AVAudioPCMBuffer(pcmFormat: target,
-                                            frameCapacity: AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 1024)
-        else { return [] }
-        let pending = Pending(buffer)
+        let needed = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 1024
+        let output: AVAudioPCMBuffer
+        if let existing = scratchOutput, existing.frameCapacity >= needed {
+            existing.frameLength = 0
+            output = existing
+        } else {
+            guard let created = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: needed) else { return }
+            scratchOutput = created
+            output = created
+        }
+        pending.arm(buffer)
         var error: NSError?
-        let status = converter.convert(to: output, error: &error) { _, state in
+        let status = converter.convert(to: output, error: &error) { [pending] _, state in
             guard let next = pending.take() else {
                 state.pointee = last ? .endOfStream : .noDataNow
                 return nil
@@ -75,15 +93,17 @@ public final class Resampler {
             state.pointee = .haveData
             return next
         }
-        guard status != .error, let channel = output.floatChannelData?[0] else { return [] }
-        return Array(UnsafeBufferPointer(start: channel, count: Int(output.frameLength)))
+        pending.clear()
+        guard status != .error, output.frameLength > 0, let channel = output.floatChannelData?[0] else { return }
+        consume(UnsafeBufferPointer(start: channel, count: Int(output.frameLength)))
     }
 
     /// Hands the converter its input once. The converter calls its input block synchronously inside `convert`, so the
     /// buffer is never actually shared across threads.
     private final class Pending: @unchecked Sendable {
         private var buffer: AVAudioPCMBuffer?
-        init(_ buffer: AVAudioPCMBuffer) { self.buffer = buffer }
+        func arm(_ buffer: AVAudioPCMBuffer) { self.buffer = buffer }
+        func clear() { self.buffer = nil }
         func take() -> AVAudioPCMBuffer? {
             defer { buffer = nil }
             return buffer

@@ -1,4 +1,5 @@
 import Accelerate
+import Darwin
 import Foundation
 
 /// Mono PCM audio at a known sample rate. Speech engines expect 16 kHz mono float in [-1, 1].
@@ -21,7 +22,24 @@ public struct AudioSamples: Sendable {
     public var length: Duration { .seconds(duration) }
 
     /// Too short or too quiet to contain speech (an accidental tap, a muted or disconnected mic): never a job.
-    public var isEffectivelySilent: Bool { duration < 0.15 || peakRMS < 0.0005 }
+    /// Early-exits on the first 30 ms window above the silence floor instead of scanning the entire recording.
+    public var isEffectivelySilent: Bool {
+        guard duration >= 0.15, !samples.isEmpty, sampleRate > 0 else { return true }
+        let win = max(1, Int(sampleRate * 0.03))
+        let floor: Float = 0.0005
+        return samples.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return true }
+            var i = 0
+            while i < buf.count {
+                let len = min(win, buf.count - i)
+                if Self.windowRMS(base, start: i, count: len) >= floor {
+                    return false
+                }
+                i += win
+            }
+            return true
+        }
+    }
 
     /// Peak RMS level (0…1) across 30 ms windows — detects quiet speech better than a whole-buffer average.
     public var peakRMS: Float {
@@ -53,9 +71,37 @@ public struct AudioSamples: Sendable {
                 guard len > 0 else { return 0 }
                 return Self.windowRMS(base, start: start, count: len)
             }
+
             let cutoff: Float
+            var first: Int
             if let threshold {
                 cutoff = threshold
+                first = 0
+                while first < buf.count, rms(first) <= cutoff { first += win }
+            } else if windowMs == 30 {
+                // Single-pass leading scan: compute peak until saturation (>= 0.1) while tracking
+                // both the first window above max cutoff (0.012) and the first above min cutoff (0.001).
+                var peak: Float = 0
+                var firstAboveMax = -1
+                var firstAboveMin = -1
+                var i = 0
+                while i < buf.count {
+                    let level = rms(i)
+                    if level > peak { peak = level }
+                    if firstAboveMin < 0 && level > 0.001 { firstAboveMin = i }
+                    if firstAboveMax < 0 && level > 0.012 { firstAboveMax = i }
+                    if peak >= 0.1 { break }
+                    i += win
+                }
+                cutoff = min(0.012, max(0.001, peak * 0.12))
+                if cutoff == 0.012 {
+                    first = firstAboveMax >= 0 ? firstAboveMax : buf.count
+                } else if firstAboveMin < 0 {
+                    first = buf.count
+                } else {
+                    first = firstAboveMin
+                    while first < buf.count, rms(first) <= cutoff { first += win }
+                }
             } else {
                 let peakWin = max(1, Int(sampleRate * 0.03))
                 var peak: Float = 0
@@ -67,9 +113,10 @@ public struct AudioSamples: Sendable {
                     i += peakWin
                 }
                 cutoff = min(0.012, max(0.001, peak * 0.12))
+                first = 0
+                while first < buf.count, rms(first) <= cutoff { first += win }
             }
-            var first = 0
-            while first < buf.count, rms(first) <= cutoff { first += win }
+
             guard first < buf.count else { return self }   // all silence -> leave untouched
             var last = min(buf.count, first + win)
             var j = buf.count - win
@@ -85,6 +132,7 @@ public struct AudioSamples: Sendable {
         }
     }
 
+    @inline(__always)
     private static func windowRMS(_ base: UnsafePointer<Float>, start: Int, count: Int) -> Float {
         var rms: Float = 0
         vDSP_rmsqv(base.advanced(by: start), 1, &rms, vDSP_Length(count))
@@ -95,38 +143,72 @@ public struct AudioSamples: Sendable {
     public func wavData() -> Data {
         let rate = UInt32(max(0, Int(sampleRate)))
         let bytesPerSample = 2
-        let dataSize = samples.count * bytesPerSample
-        var data = Data(count: 44 + dataSize)
-        data.withUnsafeMutableBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            func writeASCII(_ s: StaticString, at offset: Int) {
-                s.withUTF8Buffer { buf in
-                    base.advanced(by: offset).copyMemory(from: buf.baseAddress!, byteCount: buf.count)
-                }
-            }
-            writeASCII("RIFF", at: 0)
-            raw.storeBytes(of: UInt32(36 + dataSize).littleEndian, toByteOffset: 4, as: UInt32.self)
-            writeASCII("WAVE", at: 8)
-            writeASCII("fmt ", at: 12)
-            raw.storeBytes(of: UInt32(16).littleEndian, toByteOffset: 16, as: UInt32.self)
-            raw.storeBytes(of: UInt16(1).littleEndian, toByteOffset: 20, as: UInt16.self)
-            raw.storeBytes(of: UInt16(1).littleEndian, toByteOffset: 22, as: UInt16.self)
-            raw.storeBytes(of: rate.littleEndian, toByteOffset: 24, as: UInt32.self)
-            raw.storeBytes(of: (rate * UInt32(bytesPerSample)).littleEndian, toByteOffset: 28, as: UInt32.self)
-            raw.storeBytes(of: UInt16(bytesPerSample).littleEndian, toByteOffset: 32, as: UInt16.self)
-            raw.storeBytes(of: UInt16(16).littleEndian, toByteOffset: 34, as: UInt16.self)
-            writeASCII("data", at: 36)
-            raw.storeBytes(of: UInt32(dataSize).littleEndian, toByteOffset: 40, as: UInt32.self)
+        let count = samples.count
+        let dataSize = count * bytesPerSample
+        let totalSize = 44 + dataSize
 
-            samples.withUnsafeBufferPointer { src in
-                for i in 0..<src.count {
-                    let s = src[i]
-                    let clamped: Float = s.isNaN ? 0 : max(-1, min(1, s))
-                    raw.storeBytes(of: Int16(clamped * 32767).littleEndian, toByteOffset: 44 + i * 2, as: Int16.self)
+        // Allocate without zero-filling: header + every PCM sample are overwritten below.
+        guard let rawPtr = Darwin.malloc(totalSize) else {
+            return Data(count: totalSize)
+        }
+        let raw = UnsafeMutableRawBufferPointer(start: rawPtr, count: totalSize)
+
+        func writeASCII(_ s: StaticString, at offset: Int) {
+            s.withUTF8Buffer { buf in
+                rawPtr.advanced(by: offset).copyMemory(from: buf.baseAddress!, byteCount: buf.count)
+            }
+        }
+        writeASCII("RIFF", at: 0)
+        raw.storeBytes(of: UInt32(36 + dataSize).littleEndian, toByteOffset: 4, as: UInt32.self)
+        writeASCII("WAVE", at: 8)
+        writeASCII("fmt ", at: 12)
+        raw.storeBytes(of: UInt32(16).littleEndian, toByteOffset: 16, as: UInt32.self)
+        raw.storeBytes(of: UInt16(1).littleEndian, toByteOffset: 20, as: UInt16.self)
+        raw.storeBytes(of: UInt16(1).littleEndian, toByteOffset: 22, as: UInt16.self)
+        raw.storeBytes(of: rate.littleEndian, toByteOffset: 24, as: UInt32.self)
+        raw.storeBytes(of: (rate * UInt32(bytesPerSample)).littleEndian, toByteOffset: 28, as: UInt32.self)
+        raw.storeBytes(of: UInt16(bytesPerSample).littleEndian, toByteOffset: 32, as: UInt16.self)
+        raw.storeBytes(of: UInt16(16).littleEndian, toByteOffset: 34, as: UInt16.self)
+        writeASCII("data", at: 36)
+        raw.storeBytes(of: UInt32(dataSize).littleEndian, toByteOffset: 40, as: UInt32.self)
+
+        let pcmDst = rawPtr.advanced(by: 44).assumingMemoryBound(to: Int16.self)
+        samples.withUnsafeBufferPointer { src in
+            guard let srcBase = src.baseAddress, count > 0 else { return }
+            let chunkSize = 4096
+            var scratch = [Float](repeating: 0, count: min(count, chunkSize))
+            var lo: Float = -1
+            var hi: Float = 1
+            var scale: Float = 32767
+            var offset = 0
+            scratch.withUnsafeMutableBufferPointer { scratchBuf in
+                guard let tmp = scratchBuf.baseAddress else { return }
+                while offset < count {
+                    let n = min(chunkSize, count - offset)
+                    let vn = vDSP_Length(n)
+                    let chunkSrc = srcBase.advanced(by: offset)
+                    // Fast NaN detection via vector sum: IEEE 754 guarantees NaN propagates to the sum.
+                    var sum: Float = 0
+                    vDSP_sve(chunkSrc, 1, &sum, vn)
+                    if sum.isNaN {
+                        for k in 0..<n {
+                            let s = chunkSrc[k]
+                            tmp[k] = s.isNaN ? 0 : max(-1, min(1, s)) * 32767
+                        }
+                    } else {
+                        vDSP_vclip(chunkSrc, 1, &lo, &hi, tmp, 1, vn)
+                        vDSP_vsmul(tmp, 1, &scale, tmp, 1, vn)
+                    }
+                    let chunkDst = pcmDst.advanced(by: offset)
+                    vDSP_vfix16(tmp, 1, chunkDst, 1, vn)
+                    #if _endian(big)
+                    for k in 0..<n { chunkDst[k] = chunkDst[k].littleEndian }
+                    #endif
+                    offset += n
                 }
             }
         }
-        return data
+        return Data(bytesNoCopy: rawPtr, count: totalSize, deallocator: .free)
     }
 }
 

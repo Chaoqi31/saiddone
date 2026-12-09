@@ -63,12 +63,26 @@ struct VolcengineTranscriber: Transcriber {
            let context = try? JSONSerialization.data(withJSONObject: ["hotwords": hints.vocabulary.map { ["word": $0] }]) {
             options["corpus"] = ["context": String(decoding: context, as: UTF8.self)]
         }
-        let body: [String: Any] = [
-            "user": ["uid": appID.isEmpty ? "SaidDone" : appID],
-            "audio": ["format": "wav", "data": audio.wavData().base64EncodedString()],
-            "request": options,
-        ]
-        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        let userData = (try? JSONSerialization.data(withJSONObject: ["uid": appID.isEmpty ? "SaidDone" : appID])) ?? Data("{}".utf8)
+        let optionsData = (try? JSONSerialization.data(withJSONObject: options)) ?? Data("{}".utf8)
+        let audioBase64 = audio.wavData().base64EncodedData()
+
+        // Assemble JSON bytes directly so JSONSerialization doesn't scan & slash-escape megabytes of base64.
+        let prefix = Data("{\"user\":".utf8)
+        let audioPrefix = Data(",\"audio\":{\"format\":\"wav\",\"data\":\"".utf8)
+        let reqPrefix = Data("\"},\"request\":".utf8)
+        let suffix = Data("}".utf8)
+
+        var body = Data()
+        body.reserveCapacity(prefix.count + userData.count + audioPrefix.count + audioBase64.count + reqPrefix.count + optionsData.count + suffix.count)
+        body.append(prefix)
+        body.append(userData)
+        body.append(audioPrefix)
+        body.append(audioBase64)
+        body.append(reqPrefix)
+        body.append(optionsData)
+        body.append(suffix)
+        request.httpBody = body
         return request
     }
 }
