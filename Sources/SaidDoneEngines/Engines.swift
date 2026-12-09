@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 import SaidDoneCore
 
 /// An engine with weights to load before its first use.
@@ -104,9 +105,16 @@ public actor Engines {
         }
     }
 
+    private struct ReadyCacheEntry: Sendable {
+        let setup: EngineSetup
+        let runtimeProxy: Proxy?
+        let pipeline: Pipeline
+    }
+
     public nonisolated let files: ModelFiles
     private let makeSession: @Sendable (Proxy?) -> URLSession
     private let idleTimeout: Duration?
+    private let readyCache = OSAllocatedUnfairLock<ReadyCacheEntry?>(initialState: nil)
     private var speech: (setup: SpeechSetup, engine: any Transcriber)?
     private var qwenRuntimeProxy: Proxy?
     private var ai: (setup: AISetup, engine: any ChatModel)?
@@ -167,6 +175,20 @@ public actor Engines {
         try await loadLocal(speech: localSpeech, ai: localAI)
     }
 
+    /// Lock-protected synchronous fast-path returning an already-prepared pipeline without hopping onto the actor.
+    /// Returns nil whenever engines have not been prepared for this exact setup/proxy or after local eviction.
+    public nonisolated func cachedReadyPipeline(for setup: EngineSetup, runtimeProxy: Proxy? = nil) -> Pipeline? {
+        readyCache.withLock { entry in
+            guard let entry, entry.setup == setup, entry.runtimeProxy == runtimeProxy else { return nil }
+            return entry.pipeline
+        }
+    }
+
+    /// Resets the local-model idle eviction timer off the hot path after a `cachedReadyPipeline` hit.
+    public func touchIdleTimer() {
+        scheduleIdleEvictionIfNeeded()
+    }
+
     /// Single actor hop that prepares local engines (if any) and returns the ready `Pipeline`.
     public func preparedPipeline(for setup: EngineSetup, runtimeProxy: Proxy? = nil) async throws(EngineError) -> Pipeline {
         let speechEngine = transcriber(setup.speech, runtimeProxy: runtimeProxy)
@@ -181,7 +203,9 @@ public actor Engines {
             search = TavilySearch(key: configured.key, session: session(configured.proxy),
                                   endpoint: configured.endpoint ?? TavilySearch.endpoint)
         }
-        return Pipeline(transcriber: speechEngine, chat: aiEngine, search: search)
+        let pipeline = Pipeline(transcriber: speechEngine, chat: aiEngine, search: search)
+        readyCache.withLock { $0 = ReadyCacheEntry(setup: setup, runtimeProxy: runtimeProxy, pipeline: pipeline) }
+        return pipeline
     }
 
     private func loadLocal(speech localSpeech: (any LocalEngine)?, ai localAI: (any LocalEngine)?) async throws(EngineError) {
@@ -235,6 +259,7 @@ public actor Engines {
     /// Releases cached on-device models to free RAM while keeping cloud clients intact.
     /// The next `prewarm`, `prepare`, or `pipeline` reloads transparently.
     public func unloadLocalModels() async {
+        readyCache.withLock { $0 = nil }
         idleEvictionTask?.cancel()
         idleEvictionTask = nil
         var activeQwenASR: Qwen3ASRTranscriber?
@@ -308,6 +333,7 @@ public actor Engines {
         }
         qwenRuntimeProxy = engine is Qwen3ASRTranscriber ? runtimeProxy : nil
         speech = (setup, engine)
+        readyCache.withLock { $0 = nil }
         if let previousQwenASR {
             Task { await previousQwenASR.shutdown() }
         }
@@ -325,6 +351,7 @@ public actor Engines {
                            dialect: CloudPreset.chat(endpoint.vendor)?.dialect ?? .standard)
         }
         ai = (setup, engine)
+        readyCache.withLock { $0 = nil }
         if wasLocalMLX, !setup.engine.isLocal {
             MLXChatModel.clearCacheIfLoaded()
         }

@@ -321,8 +321,8 @@ final class Dictation {
             await history.close(id, transcript: nil, outcome: .failed(.cancelled), retention: prefs.historyRetention)
             return
         }
-        setStage(.preparing, for: id)
         if vault.state == .loading {
+            setStage(.preparing, for: id)
             await vault.loaded()
         }
         let setup = EngineSetup(prefs, key: vault.key)
@@ -344,10 +344,20 @@ final class Dictation {
         let outcome: Outcome
         do throws(PipelineFailure) {
             let pipeline: Pipeline
-            do {
-                pipeline = try await engines.preparedPipeline(for: setup, runtimeProxy: prefs.proxy)
-            } catch {
-                throw PipelineFailure(reason: Failure(error), stage: .preparing, transcript: nil)
+            if let warm = engines.cachedReadyPipeline(for: setup, runtimeProxy: prefs.proxy) {
+                pipeline = warm
+                setStage(.transcribing, for: id)
+                if setup.speech.engine.localModel != nil || setup.ai.engine.isLocal {
+                    let engines = self.engines
+                    Task.detached(priority: .utility) { await engines.touchIdleTimer() }
+                }
+            } else {
+                setStage(.preparing, for: id)
+                do {
+                    pipeline = try await engines.preparedPipeline(for: setup, runtimeProxy: prefs.proxy)
+                } catch {
+                    throw PipelineFailure(reason: Failure(error), stage: .preparing, transcript: nil)
+                }
             }
             let result = try await pipeline.run(job.audio, job.request, context,
                                                 budget: Self.aiBudget(for: setup, audio: job.audio.length,
@@ -431,7 +441,7 @@ final class Dictation {
 
     /// Stage reports hop to the main actor, so one can arrive after its job ended; only the running job's count.
     private func setStage(_ stage: Stage, for id: JobID) {
-        guard running?.id == id else { return }
+        guard running?.id == id, self.stage != stage else { return }
         self.stage = stage
         updatePhase()
     }

@@ -203,6 +203,29 @@ struct EnginesTests {
         await engines.prewarm(EngineSetup(speech: speech, ai: AISetup(.cloud(endpoint), key: "k2", proxy: nil)))
         #expect(server.received.map(\.request.httpMethod) == ["HEAD", "GET", "GET"])
     }
+
+    @Test func cachedReadyPipelineHitsAfterPrepareAndInvalidatesOnEvictOrSetupChange() async throws {
+        let server = StubServer { _ in .json(["choices": [["message": ["content": "ok"]]]]) }
+        let engines = Engines(files: ModelFiles(root: try temporaryDirectory()),
+                              makeSession: { _ in server.session },
+                              idleTimeout: nil)
+        let endpoint = CloudEndpoint(vendor: "openai", baseURL: server.baseURL, model: "m1")
+        let setup1 = EngineSetup(
+            speech: SpeechSetup(.cloud(endpoint), key: "k1", proxy: nil),
+            ai: AISetup(.cloud(endpoint), key: "k1", proxy: nil)
+        )
+        let setup2 = EngineSetup(
+            speech: SpeechSetup(.cloud(endpoint), key: "k2", proxy: nil),
+            ai: AISetup(.cloud(endpoint), key: "k2", proxy: nil)
+        )
+        #expect(engines.cachedReadyPipeline(for: setup1) == nil)
+        _ = try await engines.preparedPipeline(for: setup1)
+        #expect(engines.cachedReadyPipeline(for: setup1) != nil)
+        #expect(engines.cachedReadyPipeline(for: setup2) == nil)
+        #expect(engines.cachedReadyPipeline(for: setup1, runtimeProxy: Proxy(host: "127.0.0.1", port: 7890)) == nil)
+        await engines.unloadLocalModels()
+        #expect(engines.cachedReadyPipeline(for: setup1) == nil)
+    }
 }
 
 struct WhisperKitOptionsTests {
