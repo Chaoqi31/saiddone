@@ -74,14 +74,20 @@ actor HistoryStore {
         save(current)
     }
 
-    /// Records how a job ended. A missing row (History was cleared mid-job) stays missing.
-    func close(_ id: JobID, transcript: String?, outcome: Outcome, retention: Retention, now: Date = .now) async {
-        if let pending = pendingAudioSaves[id] {
+    private func awaitPendingAudioSave(for id: JobID) async {
+        // Keep `pendingAudioSaves[id]` in the map while awaiting so concurrent `close` and `reopen`
+        // callers await the same in-flight audio save rather than racing to `.retryUnavailable`.
+        while let pending = pendingAudioSaves[id] {
             await pending.task.value
             if pendingAudioSaves[id]?.token == pending.token {
                 pendingAudioSaves[id] = nil
             }
         }
+    }
+
+    /// Records how a job ended. A missing row (History was cleared mid-job) stays missing.
+    func close(_ id: JobID, transcript: String?, outcome: Outcome, retention: Retention, now: Date = .now) async {
+        await awaitPendingAudioSave(for: id)
         guard var entry = entry(id) else { return }
         if let transcript { entry.transcript = transcript }
         entry.outcome = outcome
@@ -96,12 +102,7 @@ actor HistoryStore {
 
     /// Retry: marks the entry pending again and returns it with its audio, or nil when the audio is gone.
     func reopen(_ id: JobID) async -> (entry: HistoryEntry, audio: AudioSamples)? {
-        if let pending = pendingAudioSaves[id] {
-            await pending.task.value
-            if pendingAudioSaves[id]?.token == pending.token {
-                pendingAudioSaves[id] = nil
-            }
-        }
+        await awaitPendingAudioSave(for: id)
         guard var entry = entry(id), entry.hasAudio, let samples = try? AudioCodec.read(audioURL(id)) else { return nil }
         entry.outcome = .pending
         save(entry)

@@ -1,4 +1,3 @@
-import AppKit
 import Foundation
 import Observation
 import SaidDoneCore
@@ -64,10 +63,5 @@ final class ModelLibrary {
         cancel(model)
         try? files.remove(model)
         installed.remove(model)
-    }
-
-    func reveal() {
-        try? FileManager.default.createDirectory(at: files.root, withIntermediateDirectories: true)
-        NSWorkspace.shared.activateFileViewerSelecting([files.root])
     }
 }

@@ -50,6 +50,8 @@ final class Dictation {
     @ObservationIgnored private var cancelled: Set<JobID> = []
     @ObservationIgnored private var running: (id: JobID, task: Task<Void, Never>)?
     @ObservationIgnored private var selection: (recording: RecordingID, task: Task<String, Never>)?
+    @ObservationIgnored private var pendingAskSelections: [JobID: Task<String, Never>] = [:]
+    @ObservationIgnored private var startRecordingTask: Task<Void, Never>?
     @ObservationIgnored private var longestRecordingTask: Task<Void, Never>?
     @ObservationIgnored private var muteTask: Task<Void, Never>?
     @ObservationIgnored private var mute: MuteToken?
@@ -185,9 +187,29 @@ final class Dictation {
             if selection?.recording == id { selection?.task.cancel() }
             selection = nil
         case let .runJob(id):
-            running = (id, Task { await execute(id) })
+            if cancelled.remove(id) != nil {
+                if let job = jobs[id] {
+                    jobs[id]?.siteTask?.cancel()
+                    jobs[id] = nil
+                    let retention = settings.prefs.historyRetention
+                    let history = self.history
+                    Task {
+                        await job.historyOpenTask?.value
+                        await history.close(id, transcript: nil, outcome: .failed(.cancelled), retention: retention)
+                    }
+                }
+                raise(.jobEnded(id))
+            } else {
+                running = (id, Task { await execute(id) })
+            }
         case let .cancelJob(id):
-            if running?.id == id { running?.task.cancel() } else { cancelled.insert(id) }
+            if running?.id == id {
+                running?.task.cancel()
+            } else {
+                cancelled.insert(id)
+                pendingAskSelections.removeValue(forKey: id)?.cancel()
+                jobs[id]?.siteTask?.cancel()
+            }
         }
     }
 
@@ -216,18 +238,26 @@ final class Dictation {
         let choice = settings.prefs.microphone
         // The microphone opens off the main actor. Waiting here used to freeze launch: AirPods make
         // AVAudioEngine.inputNode block until the main run loop answers, and this call was that run loop.
-        Task {
+        startRecordingTask?.cancel()
+        startRecordingTask = Task {
+            guard !Task.isCancelled, machine.recording?.id == id else { return }
             do {
                 let substituted = try await recorder.start(choice)
-                guard machine.recording?.id == id else { return }
+                guard !Task.isCancelled, machine.recording?.id == id else {
+                    if machine.recording == nil,
+                       recorder.state == .recording || recorder.state == .starting(.recording) {
+                        recorder.discard()
+                    }
+                    return
+                }
                 if substituted, case let .device(_, name) = choice { show(.microphoneMissing(name)) }
             } catch let error as CaptureError {
-                guard machine.recording?.id == id else { return }
+                guard !Task.isCancelled, machine.recording?.id == id else { return }
                 cancelRecordingTimers()
                 raise(.captureFailed(id))
                 return show(.microphoneFailed(error))
             } catch {
-                guard machine.recording?.id == id else { return }
+                guard !Task.isCancelled, machine.recording?.id == id else { return }
                 cancelRecordingTimers()
                 raise(.captureFailed(id))
                 return show(.microphoneFailed(.engineFailed))
@@ -275,6 +305,11 @@ final class Dictation {
         }
         let target = prefs.translationTarget
         let submit: (Request) -> Void = { request in
+            if self.cancelled.remove(job) != nil {
+                siteTask?.cancel()
+                self.raise(.jobDropped(job))
+                return
+            }
             let entry = HistoryEntry(id: job, created: .now, request: request, app: app,
                                      audioSeconds: audio.duration, hasAudio: false)
             let history = self.history
@@ -295,7 +330,9 @@ final class Dictation {
                 submit(.ask(selection: ""))
                 return
             }
+            pendingAskSelections[job] = pendingSelection
             Task {
+                defer { pendingAskSelections[job] = nil }
                 let selected = await pendingSelection.value
                 if cancelled.remove(job) != nil {
                     siteTask?.cancel()
@@ -324,6 +361,11 @@ final class Dictation {
         if vault.state == .loading {
             setStage(.preparing, for: id)
             await vault.loaded()
+            if cancelled.remove(id) != nil || Task.isCancelled {
+                await job.historyOpenTask?.value
+                await history.close(id, transcript: nil, outcome: .failed(.cancelled), retention: prefs.historyRetention)
+                return
+            }
         }
         let setup = EngineSetup(prefs, key: vault.key)
         let personalization = prefs.personalization
@@ -342,6 +384,7 @@ final class Dictation {
                                  tone: initialTone, lexicon: dictionary.lexicon)
         var transcript: String?
         let outcome: Outcome
+        var failedNotice: Notice?
         do throws(PipelineFailure) {
             let pipeline: Pipeline
             if let warm = engines.cachedReadyPipeline(for: setup, runtimeProxy: prefs.proxy) {
@@ -365,6 +408,9 @@ final class Dictation {
                                                 resolveTone: resolveTone) { stage in
                 Task { @MainActor [weak self] in self?.setStage(stage, for: id) }
             }
+            if cancelled.remove(id) != nil || Task.isCancelled {
+                throw PipelineFailure(reason: .cancelled, stage: stage ?? .polishing, transcript: result.transcript)
+            }
             transcript = result.transcript
             outcome = deliver(result.output, question: result.transcript, for: job)
             await job.historyOpenTask?.value
@@ -376,11 +422,14 @@ final class Dictation {
             outcome = .failed(error.reason)
             if error.reason != .cancelled {
                 if prefs.sounds { Sounds.failed.play() }
-                show(.failed(error.reason, entry: id, transcript: error.transcript))
+                failedNotice = .failed(error.reason, entry: id, transcript: error.transcript)
             }
             await job.historyOpenTask?.value
         }
         await history.close(id, transcript: transcript, outcome: outcome, retention: prefs.historyRetention)
+        if let failedNotice {
+            show(failedNotice)
+        }
     }
 
     private func deliver(_ output: Output, question: String, for job: Job) -> Outcome {
@@ -426,6 +475,8 @@ final class Dictation {
     }
 
     private func cancelRecordingTimers() {
+        startRecordingTask?.cancel()
+        startRecordingTask = nil
         longestRecordingTask?.cancel()
         longestRecordingTask = nil
         muteTask?.cancel()

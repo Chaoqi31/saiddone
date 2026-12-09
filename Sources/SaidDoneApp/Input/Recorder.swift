@@ -197,15 +197,17 @@ final class Recorder {
 
     private func handleCaptureLost(for lostGeneration: Int) {
         guard generation == lostGeneration, state == .recording else { return }
-        stopEngine()
+        // Tear down the dead engine while preserving `capture` so `Dictation.end()` calling `stop()`
+        // harvests every recorded sample instead of dropping speech on mic disconnect.
+        stopEngine(clearCapture: false)
         onCaptureLost?()
     }
 
-    private func stopEngine() {
+    private func stopEngine(clearCapture: Bool = true) {
         let stopUpTo = generation
         generation &+= 1
         state = .idle
-        capture = nil
+        if clearCapture { capture = nil }
         levels = Array(repeating: 0, count: levels.count)
         backend.stop(generation: stopUpTo)
     }
