@@ -36,6 +36,11 @@ actor HistoryStore {
         save(entry)
     }
 
+    func openPendingWithAudio(_ entry: HistoryEntry, audio samples: AudioSamples) {
+        save(entry)
+        enqueueAudio(samples, for: entry.id)
+    }
+
     func enqueueAudio(_ samples: AudioSamples, for id: JobID) {
         let target = audioURL(id)
         let temp = target.deletingLastPathComponent().appending(path: "\(id.uuidString).tmp.m4a")
@@ -71,8 +76,11 @@ actor HistoryStore {
 
     /// Records how a job ended. A missing row (History was cleared mid-job) stays missing.
     func close(_ id: JobID, transcript: String?, outcome: Outcome, retention: Retention, now: Date = .now) async {
-        if let pending = pendingAudioSaves.removeValue(forKey: id) {
+        if let pending = pendingAudioSaves[id] {
             await pending.task.value
+            if pendingAudioSaves[id]?.token == pending.token {
+                pendingAudioSaves[id] = nil
+            }
         }
         guard var entry = entry(id) else { return }
         if let transcript { entry.transcript = transcript }
@@ -88,8 +96,11 @@ actor HistoryStore {
 
     /// Retry: marks the entry pending again and returns it with its audio, or nil when the audio is gone.
     func reopen(_ id: JobID) async -> (entry: HistoryEntry, audio: AudioSamples)? {
-        if let pending = pendingAudioSaves.removeValue(forKey: id) {
+        if let pending = pendingAudioSaves[id] {
             await pending.task.value
+            if pendingAudioSaves[id]?.token == pending.token {
+                pendingAudioSaves[id] = nil
+            }
         }
         guard var entry = entry(id), entry.hasAudio, let samples = try? AudioCodec.read(audioURL(id)) else { return nil }
         entry.outcome = .pending

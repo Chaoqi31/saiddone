@@ -245,6 +245,15 @@ struct PipelineTests {
         #expect(Budget.ai(local: true, audio: .seconds(2), request: .ask(selection: "")) == .seconds(60))
         #expect(Budget.ai(local: false, audio: .seconds(2), request: .ask(selection: "hi")) == .seconds(30))
     }
+
+    @Test func deferredToneResolvesAfterTranscriptionAndInjectsIntoPrompt() async throws {
+        let chat = ScriptedChat([.success("Done.")])
+        let pipeline = Pipeline(transcriber: StubTranscriber(result: .success("ship it")), chat: chat)
+        let result = try await pipeline.run(speech, .dictate, JobContext(), budget: nil,
+                                            resolveTone: { "Formal engineering tone" })
+        #expect(result.output == .insert("Done."))
+        #expect(chat.prompts.first?.system.contains("Formal engineering tone") == true)
+    }
 }
 
 private final class StageRecorder: @unchecked Sendable {

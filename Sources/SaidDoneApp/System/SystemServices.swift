@@ -92,12 +92,22 @@ enum BrowserSite {
         return nil
     }
 
+    nonisolated static func isSupportedBrowser(_ bundleID: String?) -> Bool {
+        guard let bundleID else { return false }
+        return readers.contains(bundleID)
+    }
+
     /// The page URL, or nil when the frontmost app is not a supported browser (or Accessibility is off).
     static func url(frontmost bundleID: String?) -> String? {
+        urlOffMain(frontmost: bundleID, pid: NSWorkspace.shared.frontmostApplication?.processIdentifier)
+    }
+
+    /// Thread-safe AX lookup using a pre-captured PID so `Dictation.end` can resolve site tones off the critical path.
+    nonisolated static func urlOffMain(frontmost bundleID: String?, pid: pid_t?) -> String? {
         url(
             frontmost: bundleID,
             isTrusted: { AXIsProcessTrusted() },
-            focusedElement: { Inserter.focusedElementEnablingManualAXIfNeeded() },
+            focusedElement: { Inserter.focusedElementEnablingManualAXIfNeeded(pid: pid) },
             urlValue: { Inserter.rawAttribute($0, kAXURLAttribute as String) },
             documentValue: { Inserter.rawAttribute($0, "AXDocument") },
             parent: { Inserter.elementAttribute($0, kAXParentAttribute as String) },

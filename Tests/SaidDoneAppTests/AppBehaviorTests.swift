@@ -514,6 +514,14 @@ struct FirstRunAndPolishTests {
         #expect(updated.hasAudio)
         #expect(updated.outcome == .delivered("Hello.", .inserted))
         #expect(FileManager.default.fileExists(atPath: store.audioURL(job.id).path))
+
+        let combined = HistoryEntry(id: UUID(), created: .now, request: .dictate, app: "com.apple.TextEdit",
+                                    audioSeconds: 1, hasAudio: false)
+        await store.openPendingWithAudio(combined, audio: samples)
+        await store.close(combined.id, transcript: "world", outcome: .delivered("World.", .inserted), retention: .forever)
+        let closedCombined = try #require(await store.entry(combined.id))
+        #expect(closedCombined.hasAudio)
+        #expect(closedCombined.outcome == .delivered("World.", .inserted))
     }
 
     @Test func answerPanelViewParsesHeadingsListsQuotesAndCodeBlocks() {

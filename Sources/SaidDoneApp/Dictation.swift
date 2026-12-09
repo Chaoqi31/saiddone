@@ -69,8 +69,11 @@ final class Dictation {
         let request: Request
         /// The app the recording was made in; the result is pasted only if it is still frontmost.
         let app: String?
-        /// The browser tab's address when the recording was made in one, for site tone rules.
+        /// The browser tab's address when known upfront (retry), or resolved concurrently via `siteTask` while ASR runs.
         let site: String?
+        let siteTask: Task<String?, Never>?
+        /// Concurrent history row + audio persistence; always awaited before `history.close`.
+        let historyOpenTask: Task<Void, Never>?
     }
 
     private let settings: SettingsStore
@@ -133,9 +136,19 @@ final class Dictation {
     func retry(_ id: JobID) {
         Task {
             guard let (entry, audio) = await history.reopen(id) else { return show(.retryUnavailable) }
-            let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-            jobs[id] = Job(audio: audio, request: entry.request, app: entry.app,
-                           site: entry.app == app ? BrowserSite.url(frontmost: app) : nil)
+            let frontmost = NSWorkspace.shared.frontmostApplication
+            let app = frontmost?.bundleIdentifier
+            let pid = frontmost?.processIdentifier
+            let siteTask: Task<String?, Never>?
+            if entry.app == app, !settings.prefs.personalization.toneBySite.isEmpty, BrowserSite.isSupportedBrowser(app) {
+                siteTask = Task.detached(priority: .userInitiated) {
+                    BrowserSite.urlOffMain(frontmost: app, pid: pid)
+                }
+            } else {
+                siteTask = nil
+            }
+            jobs[id] = Job(audio: audio, request: entry.request, app: entry.app, site: nil,
+                           siteTask: siteTask, historyOpenTask: nil)
             raise(.retry(id))
         }
     }
@@ -241,8 +254,9 @@ final class Dictation {
         cancelRecordingTimers()
         let audio = recorder.stop()
         restoreOutput()
-        let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        let site = BrowserSite.url(frontmost: app)
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        let app = frontmost?.bundleIdentifier
+        let pid = frontmost?.processIdentifier
         let pendingSelection = selection?.recording == id ? selection?.task : nil
         selection = nil
         guard !audio.isEffectivelySilent else {
@@ -250,28 +264,51 @@ final class Dictation {
             raise(.jobDropped(job))
             return show(.nothingHeard)
         }
-        let target = settings.prefs.translationTarget
-        Task {
-            let request: Request = switch mode {
-            case .dictation: .dictate
-            case .translation: .translate(to: target)
-            case .ask: .ask(selection: await pendingSelection?.value ?? "")
+        let prefs = settings.prefs
+        let siteTask: Task<String?, Never>?
+        if !prefs.personalization.toneBySite.isEmpty, BrowserSite.isSupportedBrowser(app) {
+            siteTask = Task.detached(priority: .userInitiated) {
+                BrowserSite.urlOffMain(frontmost: app, pid: pid)
             }
-            await history.openPending(HistoryEntry(id: job, created: .now, request: request, app: app,
-                                                   audioSeconds: audio.duration, hasAudio: false))
-            if cancelled.remove(job) != nil {
-                await history.close(job, transcript: nil, outcome: .failed(.cancelled),
-                                    retention: settings.prefs.historyRetention)
-                return raise(.jobDropped(job))
+        } else {
+            siteTask = nil
+        }
+        let target = prefs.translationTarget
+        let submit: (Request) -> Void = { request in
+            let entry = HistoryEntry(id: job, created: .now, request: request, app: app,
+                                     audioSeconds: audio.duration, hasAudio: false)
+            let history = self.history
+            let openTask = Task.detached(priority: .utility) {
+                await history.openPendingWithAudio(entry, audio: audio)
             }
-            await history.enqueueAudio(audio, for: job)
-            jobs[job] = Job(audio: audio, request: request, app: app, site: site)
-            raise(.jobReady(job))
+            self.jobs[job] = Job(audio: audio, request: request, app: app, site: nil,
+                                 siteTask: siteTask, historyOpenTask: openTask)
+            self.raise(.jobReady(job))
+        }
+        switch mode {
+        case .dictation:
+            submit(.dictate)
+        case .translation:
+            submit(.translate(to: target))
+        case .ask:
+            guard let pendingSelection else {
+                submit(.ask(selection: ""))
+                return
+            }
+            Task {
+                let selected = await pendingSelection.value
+                if cancelled.remove(job) != nil {
+                    siteTask?.cancel()
+                    return raise(.jobDropped(job))
+                }
+                submit(.ask(selection: selected))
+            }
         }
     }
 
     private func execute(_ id: JobID) async {
         defer {
+            jobs[id]?.siteTask?.cancel()
             jobs[id] = nil
             running = nil
             stage = nil
@@ -279,27 +316,48 @@ final class Dictation {
         }
         guard let job = jobs[id] else { return }
         let prefs = settings.prefs
+        if cancelled.remove(id) != nil || Task.isCancelled {
+            await job.historyOpenTask?.value
+            await history.close(id, transcript: nil, outcome: .failed(.cancelled), retention: prefs.historyRetention)
+            return
+        }
         setStage(.preparing, for: id)
-        await vault.loaded()
+        if vault.state == .loading {
+            await vault.loaded()
+        }
         let setup = EngineSetup(prefs, key: vault.key)
-        let context = JobContext(language: prefs.spokenLanguage.language, profile: prefs.personalization.profile,
-                                 tone: prefs.personalization.tone(for: job.app, site: job.site), lexicon: dictionary.lexicon)
+        let personalization = prefs.personalization
+        let jobApp = job.app
+        let siteTask = job.siteTask
+        let resolveTone: (@Sendable () async -> String?)? = if let siteTask {
+            {
+                let resolvedSite = await siteTask.value
+                return personalization.tone(for: jobApp, site: resolvedSite)
+            }
+        } else {
+            nil
+        }
+        let initialTone = siteTask == nil ? personalization.tone(for: jobApp, site: job.site) : nil
+        let context = JobContext(language: prefs.spokenLanguage.language, profile: personalization.profile,
+                                 tone: initialTone, lexicon: dictionary.lexicon)
         var transcript: String?
         let outcome: Outcome
         do throws(PipelineFailure) {
+            let pipeline: Pipeline
             do {
-                try await engines.prepare(setup, runtimeProxy: prefs.proxy)
+                pipeline = try await engines.preparedPipeline(for: setup, runtimeProxy: prefs.proxy)
             } catch {
                 throw PipelineFailure(reason: Failure(error), stage: .preparing, transcript: nil)
             }
-            let pipeline = await engines.pipeline(for: setup, runtimeProxy: prefs.proxy)
             let result = try await pipeline.run(job.audio, job.request, context,
                                                 budget: Self.aiBudget(for: setup, audio: job.audio.length,
-                                                                      request: job.request)) { stage in
+                                                                      request: job.request),
+                                                resolveTone: resolveTone) { stage in
                 Task { @MainActor [weak self] in self?.setStage(stage, for: id) }
             }
             transcript = result.transcript
             outcome = deliver(result.output, question: result.transcript, for: job)
+            await job.historyOpenTask?.value
             if outcome.text != nil {
                 await history.recordUsage(result.transcript, spokenSeconds: job.audio.duration)
             }
@@ -310,6 +368,7 @@ final class Dictation {
                 if prefs.sounds { Sounds.failed.play() }
                 show(.failed(error.reason, entry: id, transcript: error.transcript))
             }
+            await job.historyOpenTask?.value
         }
         await history.close(id, transcript: transcript, outcome: outcome, retention: prefs.historyRetention)
     }

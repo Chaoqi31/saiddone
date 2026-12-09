@@ -129,7 +129,7 @@ final class Inserter {
         return text
     }
 
-    static func focusedElement() -> AXUIElement? {
+    nonisolated static func focusedElement() -> AXUIElement? {
         var value: AnyObject?
         guard AXUIElementCopyAttributeValue(AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute as CFString,
                                             &value) == .success,
@@ -148,11 +148,22 @@ final class Inserter {
         )
     }
 
+    nonisolated static func focusedElementEnablingManualAXIfNeeded(pid: pid_t?) -> AXUIElement? {
+        focusedElementEnablingManualAXIfNeeded(
+            readFocused: focusedElement,
+            isUsable: isEditable,
+            enableManualAX: { enableManualAX(pid: pid) }
+        )
+    }
+
     static func enableFrontmostManualAX() {
-        if let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier {
-            let app = AXUIElementCreateApplication(pid)
-            _ = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-        }
+        enableManualAX(pid: NSWorkspace.shared.frontmostApplication?.processIdentifier)
+    }
+
+    nonisolated static func enableManualAX(pid: pid_t?) {
+        guard let pid else { return }
+        let app = AXUIElementCreateApplication(pid)
+        _ = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
     }
 
     nonisolated static func focusedElementEnablingManualAXIfNeeded<Element>(
@@ -170,7 +181,7 @@ final class Inserter {
         return isEditable(focused)
     }
 
-    static func isEditable(_ element: AXUIElement) -> Bool {
+    nonisolated static func isEditable(_ element: AXUIElement) -> Bool {
         var current: AXUIElement? = element
         for depth in 0...2 {
             guard let node = current else { break }
@@ -234,38 +245,38 @@ final class Inserter {
         return SelectionProbe(rangeLength: range?.length, text: nil)
     }
 
-    static func rawAttribute(_ element: AXUIElement, _ attribute: String) -> AnyObject? {
+    nonisolated static func rawAttribute(_ element: AXUIElement, _ attribute: String) -> AnyObject? {
         var value: AnyObject?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return nil }
         return value
     }
 
-    static func elementAttribute(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
+    nonisolated static func elementAttribute(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
         guard let value = rawAttribute(element, attribute),
               CFGetTypeID(value) == AXUIElementGetTypeID()
         else { return nil }
         return (value as! AXUIElement)
     }
 
-    static func string(_ element: AXUIElement, _ attribute: String) -> String? {
+    nonisolated static func string(_ element: AXUIElement, _ attribute: String) -> String? {
         rawAttribute(element, attribute) as? String
     }
 
-    static func bool(_ element: AXUIElement, _ attribute: String) -> Bool? {
+    nonisolated static func bool(_ element: AXUIElement, _ attribute: String) -> Bool? {
         rawAttribute(element, attribute) as? Bool
     }
 
-    static func int(_ element: AXUIElement, _ attribute: String) -> Int? {
+    nonisolated static func int(_ element: AXUIElement, _ attribute: String) -> Int? {
         (rawAttribute(element, attribute) as? NSNumber)?.intValue
     }
 
-    static func isAttributeSettable(_ element: AXUIElement, _ attribute: String) -> Bool {
+    nonisolated static func isAttributeSettable(_ element: AXUIElement, _ attribute: String) -> Bool {
         var settable = DarwinBoolean(false)
         guard AXUIElementIsAttributeSettable(element, attribute as CFString, &settable) == .success else { return false }
         return settable.boolValue
     }
 
-    static func selectedTextRange(_ element: AXUIElement) -> CFRange? {
+    nonisolated static func selectedTextRange(_ element: AXUIElement) -> CFRange? {
         guard let value = rawAttribute(element, kAXSelectedTextRangeAttribute as String),
               CFGetTypeID(value) == AXValueGetTypeID()
         else { return nil }
@@ -276,7 +287,7 @@ final class Inserter {
         return range
     }
 
-    static func string(_ element: AXUIElement, forRange range: CFRange) -> String? {
+    nonisolated static func string(_ element: AXUIElement, forRange range: CFRange) -> String? {
         var mutable = range
         guard let axRange = AXValueCreate(.cfRange, &mutable) else { return nil }
         var value: AnyObject?

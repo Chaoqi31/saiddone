@@ -163,13 +163,40 @@ public actor Engines {
         let localSpeech = speechEngine as? any LocalEngine
         let localAI = chatModel(setup.ai) as? any LocalEngine
         scheduleIdleEvictionIfNeeded()
+        try await loadLocal(speech: localSpeech, ai: localAI)
+    }
+
+    /// Single actor hop that prepares local engines (if any) and returns the ready `Pipeline`.
+    public func preparedPipeline(for setup: EngineSetup, runtimeProxy: Proxy? = nil) async throws(EngineError) -> Pipeline {
+        let speechEngine = transcriber(setup.speech, runtimeProxy: runtimeProxy)
+        await syncRuntimeProxy(runtimeProxy, on: speechEngine)
+        let aiEngine = chatModel(setup.ai)
+        let localSpeech = speechEngine as? any LocalEngine
+        let localAI = aiEngine as? any LocalEngine
+        scheduleIdleEvictionIfNeeded()
+        try await loadLocal(speech: localSpeech, ai: localAI)
+        var search: any SearchEngine = NoSearch()
+        if let configured = setup.search {
+            search = TavilySearch(key: configured.key, session: session(configured.proxy),
+                                  endpoint: configured.endpoint ?? TavilySearch.endpoint)
+        }
+        return Pipeline(transcriber: speechEngine, chat: aiEngine, search: search)
+    }
+
+    private func loadLocal(speech localSpeech: (any LocalEngine)?, ai localAI: (any LocalEngine)?) async throws(EngineError) {
+        if localSpeech == nil && localAI == nil { return }
+        if let localSpeech, localAI == nil {
+            try await localSpeech.load()
+            return
+        }
+        if let localAI, localSpeech == nil {
+            try await localAI.load()
+            return
+        }
+        guard let localSpeech, let localAI else { return }
         do {
-            async let loadSpeech: Void = {
-                if let localSpeech { try await localSpeech.load() }
-            }()
-            async let loadAI: Void = {
-                if let localAI { try await localAI.load() }
-            }()
+            async let loadSpeech: Void = localSpeech.load()
+            async let loadAI: Void = localAI.load()
             _ = try await (loadSpeech, loadAI)
         } catch let error as EngineError {
             throw error

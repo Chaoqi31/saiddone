@@ -275,6 +275,13 @@ public struct Pipeline: Sendable {
     public func run(_ audio: AudioSamples, _ request: Request, _ context: JobContext, budget: Duration?,
                     stage report: @escaping @Sendable (Stage) -> Void = { _ in })
     async throws(PipelineFailure) -> PipelineResult {
+        try await run(audio, request, context, budget: budget, resolveTone: nil, stage: report)
+    }
+
+    public func run(_ audio: AudioSamples, _ request: Request, _ context: JobContext, budget: Duration?,
+                    resolveTone: (@Sendable () async -> String?)?,
+                    stage report: @escaping @Sendable (Stage) -> Void = { _ in })
+    async throws(PipelineFailure) -> PipelineResult {
         let clock = ContinuousClock()
         let start = clock.now
 
@@ -297,8 +304,14 @@ public struct Pipeline: Sendable {
         if transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return result(.nothing(.noSpeech)) }
         if Transcript.isFillerOnly(transcript) { return result(.nothing(.nothingSaid)) }
 
+        let resolvedTone: String?
+        if let resolveTone {
+            resolvedTone = await resolveTone()
+        } else {
+            resolvedTone = context.tone
+        }
         let prompts = PromptContext(spokenLanguage: context.language, profile: context.profile,
-                                    tone: context.tone, terms: context.lexicon.promptTerms())
+                                    tone: resolvedTone, terms: context.lexicon.promptTerms())
         let stage: Stage
         let prompt: Prompt
         let parse: @Sendable (String) -> Output?
