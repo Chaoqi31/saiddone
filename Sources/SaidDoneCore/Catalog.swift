@@ -153,7 +153,7 @@ public struct CloudPreset: Identifiable, Hashable, Sendable {
         deepseek,
         CloudPreset("openai", "OpenAI", "https://api.openai.com/v1", ["gpt-5.6-luna", "gpt-5.6-terra"],
                     dialect: .openAI, keyURL: "https://platform.openai.com/api-keys"),
-        CloudPreset("zhipu", "Zhipu GLM", "https://open.bigmodel.cn/api/paas/v4", ["glm-5.2"],
+        CloudPreset("zhipu", "Zhipu GLM", "https://open.bigmodel.cn/api/paas/v4", ["glm-5.2", "glm-5.3-flash"],
                     dialect: .thinkingOff, keyURL: "https://open.bigmodel.cn/usercenter/apikeys"),
         CloudPreset("moonshot", "Moonshot Kimi", "https://api.moonshot.cn/v1", [],
                     keyURL: "https://platform.moonshot.cn/console/api-keys"),

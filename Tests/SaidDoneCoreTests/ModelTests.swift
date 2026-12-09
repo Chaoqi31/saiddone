@@ -240,3 +240,12 @@ struct HistoryTests {
         #expect(UsageStats(words: 1, dictations: 1, spokenSeconds: 60).timeSaved == .zero)
     }
 }
+
+struct CatalogTests {
+    @Test func zhipuPresetKeepsDefaultAndListsLiveModels() {
+        let preset = CloudPreset.chat("zhipu")
+        #expect(preset?.models == ["glm-5.2", "glm-5.3-flash"])
+        #expect(preset?.defaultEndpoint.model == "glm-5.2")
+        #expect(preset?.dialect == .thinkingOff)
+    }
+}
