@@ -1,5 +1,6 @@
 import AppKit
 import Observation
+import os
 import SaidDoneCore
 import SaidDoneEngines
 
@@ -54,6 +55,13 @@ final class Dictation {
     @ObservationIgnored private var streamingAnswerJobID: JobID?
     @ObservationIgnored private var selection: (recording: RecordingID, task: Task<String, Never>)?
     @ObservationIgnored private var contextCapture: (recording: RecordingID, task: Task<ActiveContext, Never>)?
+    @ObservationIgnored private var liveRecording: (
+        recording: RecordingID,
+        setup: EngineSetup,
+        proxy: Proxy?,
+        bridge: SampleStreamBridge,
+        task: Task<LiveSessionResult?, Never>
+    )?
     @ObservationIgnored private var pendingAskSelections: [JobID: Task<String, Never>] = [:]
     @ObservationIgnored private var startRecordingTask: Task<Void, Never>?
     @ObservationIgnored private var longestRecordingTask: Task<Void, Never>?
@@ -70,6 +78,76 @@ final class Dictation {
         let previousMisheard: [Term.ID: [String]]
     }
 
+    private struct LiveSessionResult: Sendable {
+        let session: any TranscriptionSession
+        let pumpTask: Task<Void, Never>
+    }
+
+    private struct DrainedTranscriptionSession: TranscriptionSession {
+        let live: LiveSessionResult
+
+        func feed(_ samples: [Float]) async {
+            await live.session.feed(samples)
+        }
+
+        func finish() async throws(EngineError) -> String {
+            if Task.isCancelled {
+                live.pumpTask.cancel()
+                await live.session.cancel()
+                throw .cancelled
+            }
+            await live.pumpTask.value
+            if Task.isCancelled {
+                await live.session.cancel()
+                throw .cancelled
+            }
+            return try await live.session.finish()
+        }
+
+        func cancel() async {
+            live.pumpTask.cancel()
+            await live.session.cancel()
+        }
+    }
+
+    private final class SampleStreamBridge: Sendable {
+        private let state = OSAllocatedUnfairLock(initialState: (sent: 0, closed: false))
+        private let continuation: AsyncStream<[Float]>.Continuation
+
+        init(continuation: AsyncStream<[Float]>.Continuation) {
+            self.continuation = continuation
+        }
+
+        func emit(_ chunk: [Float]) {
+            guard !chunk.isEmpty else { return }
+            state.withLock { s in
+                guard !s.closed else { return }
+                s.sent += chunk.count
+                continuation.yield(chunk)
+            }
+        }
+
+        func closeAndFlush(allSamples: [Float]) {
+            state.withLock { s in
+                guard !s.closed else { return }
+                s.closed = true
+                if s.sent < allSamples.count {
+                    continuation.yield(Array(allSamples[s.sent...]))
+                    s.sent = allSamples.count
+                }
+                continuation.finish()
+            }
+        }
+
+        func cancel() {
+            state.withLock { s in
+                guard !s.closed else { return }
+                s.closed = true
+                continuation.finish()
+            }
+        }
+    }
+
     private struct Job {
         let audio: AudioSamples
         let request: Request
@@ -82,6 +160,9 @@ final class Dictation {
         let contextTask: Task<ActiveContext, Never>?
         /// Concurrent history row + audio persistence; always awaited before `history.close`.
         let historyOpenTask: Task<Void, Never>?
+        let liveSessionTask: Task<LiveSessionResult?, Never>?
+        let liveSetup: EngineSetup?
+        let liveProxy: Proxy?
     }
 
     private let settings: SettingsStore
@@ -161,7 +242,8 @@ final class Dictation {
                 siteTask = nil
             }
             jobs[id] = Job(audio: audio, request: entry.request, app: entry.app, site: nil,
-                           siteTask: siteTask, contextTask: nil, historyOpenTask: nil)
+                           siteTask: siteTask, contextTask: nil, historyOpenTask: nil,
+                           liveSessionTask: nil, liveSetup: nil, liveProxy: nil)
             raise(.retry(id))
         }
     }
@@ -198,11 +280,13 @@ final class Dictation {
             if selection?.recording == id { selection?.task.cancel() }
             selection = nil
             cancelContextCapture(for: id)
+            cancelLiveRecording(for: id)
         case let .runJob(id):
             if cancelled.remove(id) != nil {
                 if let job = jobs[id] {
                     jobs[id]?.siteTask?.cancel()
                     jobs[id]?.contextTask?.cancel()
+                    cancelJobLiveSession(job.liveSessionTask)
                     jobs[id] = nil
                     let retention = settings.prefs.historyRetention
                     let history = self.history
@@ -227,6 +311,7 @@ final class Dictation {
                 pendingAskSelections.removeValue(forKey: id)?.cancel()
                 jobs[id]?.siteTask?.cancel()
                 jobs[id]?.contextTask?.cancel()
+                cancelJobLiveSession(jobs[id]?.liveSessionTask)
             }
         }
     }
@@ -260,6 +345,48 @@ final class Dictation {
         let setup = EngineSetup(settings.prefs, key: vault.key)
         let runtimeProxy = settings.prefs.proxy
         Task { await engines.prewarm(setup, runtimeProxy: runtimeProxy) }
+
+        cancelLiveRecording()
+        let onSamples: (@Sendable ([Float]) -> Void)?
+        if let warm = engines.cachedReadyPipeline(for: setup, runtimeProxy: runtimeProxy),
+           let streaming = warm.transcriber as? any StreamingTranscriber {
+            let (stream, continuation) = AsyncStream.makeStream(of: [Float].self)
+            let bridge = SampleStreamBridge(continuation: continuation)
+            let pendingContextTask = contextCapture?.recording == id ? contextCapture?.task : nil
+            let language = beginPrefs.spokenLanguage.language
+            let lexiconHints = dictionary.lexicon.recognitionHints()
+            let startTask = Task<LiveSessionResult?, Never> {
+                var entities: [String] = []
+                if let pendingContextTask,
+                   let captured = await Deadline.race(.milliseconds(80), { await pendingContextTask.value }) {
+                    entities = captured.entities
+                }
+                guard !Task.isCancelled else { return nil }
+                let vocabulary = Pipeline.mergedVocabulary(lexicon: lexiconHints, entities: entities)
+                let hints = RecognitionHints(language: language, vocabulary: vocabulary)
+                do {
+                    let session = try await streaming.startSession(hints: hints)
+                    if Task.isCancelled {
+                        await session.cancel()
+                        return nil
+                    }
+                    let pumpTask = Task {
+                        for await chunk in stream {
+                            if Task.isCancelled { break }
+                            await session.feed(chunk)
+                        }
+                    }
+                    return LiveSessionResult(session: session, pumpTask: pumpTask)
+                } catch {
+                    return nil
+                }
+            }
+            liveRecording = (id, setup, runtimeProxy, bridge, startTask)
+            onSamples = { chunk in bridge.emit(chunk) }
+        } else {
+            onSamples = nil
+        }
+
         let choice = settings.prefs.microphone
         // The microphone opens off the main actor. Waiting here used to freeze launch: AirPods make
         // AVAudioEngine.inputNode block until the main run loop answers, and this call was that run loop.
@@ -267,12 +394,13 @@ final class Dictation {
         startRecordingTask = Task {
             guard !Task.isCancelled, machine.recording?.id == id else { return }
             do {
-                let substituted = try await recorder.start(choice)
+                let substituted = try await recorder.start(choice, onSamples: onSamples)
                 guard !Task.isCancelled, machine.recording?.id == id else {
                     if machine.recording == nil,
                        recorder.state == .recording || recorder.state == .starting(.recording) {
                         recorder.discard()
                     }
+                    cancelLiveRecording(for: id)
                     return
                 }
                 if substituted, case let .device(_, name) = choice { show(.microphoneMissing(name)) }
@@ -280,12 +408,14 @@ final class Dictation {
                 guard !Task.isCancelled, machine.recording?.id == id else { return }
                 cancelRecordingTimers()
                 cancelContextCapture(for: id)
+                cancelLiveRecording(for: id)
                 raise(.captureFailed(id))
                 return show(.microphoneFailed(error))
             } catch {
                 guard !Task.isCancelled, machine.recording?.id == id else { return }
                 cancelRecordingTimers()
                 cancelContextCapture(for: id)
+                cancelLiveRecording(for: id)
                 raise(.captureFailed(id))
                 return show(.microphoneFailed(.engineFailed))
             }
@@ -318,13 +448,18 @@ final class Dictation {
         selection = nil
         let pendingContext = contextCapture?.recording == id ? contextCapture?.task : nil
         contextCapture = nil
+        let pendingLive = liveRecording?.recording == id ? liveRecording : nil
+        if liveRecording?.recording == id { liveRecording = nil }
         guard !audio.isEffectivelySilent else {
             pendingSelection?.cancel()
             pendingContext?.cancel()
+            pendingLive?.bridge.cancel()
+            cancelJobLiveSession(pendingLive?.task)
             log.error("recorder: no speech captured, \(audio.duration, privacy: .public)s peak \(audio.peakRMS, privacy: .public)")
             raise(.jobDropped(job))
             return show(.nothingHeard)
         }
+        pendingLive?.bridge.closeAndFlush(allSamples: audio.samples)
         let prefs = settings.prefs
         let siteTask: Task<String?, Never>?
         if !prefs.personalization.toneBySite.isEmpty, BrowserSite.isSupportedBrowser(app), pendingContext == nil {
@@ -339,6 +474,7 @@ final class Dictation {
             if self.cancelled.remove(job) != nil {
                 siteTask?.cancel()
                 pendingContext?.cancel()
+                self.cancelJobLiveSession(pendingLive?.task)
                 self.raise(.jobDropped(job))
                 return
             }
@@ -349,7 +485,9 @@ final class Dictation {
                 await history.openPendingWithAudio(entry, audio: audio)
             }
             self.jobs[job] = Job(audio: audio, request: request, app: app, site: nil,
-                                 siteTask: siteTask, contextTask: pendingContext, historyOpenTask: openTask)
+                                 siteTask: siteTask, contextTask: pendingContext, historyOpenTask: openTask,
+                                 liveSessionTask: pendingLive?.task, liveSetup: pendingLive?.setup,
+                                 liveProxy: pendingLive?.proxy)
             self.raise(.jobReady(job))
         }
         switch mode {
@@ -369,6 +507,7 @@ final class Dictation {
                 if cancelled.remove(job) != nil {
                     siteTask?.cancel()
                     pendingContext?.cancel()
+                    cancelJobLiveSession(pendingLive?.task)
                     return raise(.jobDropped(job))
                 }
                 submit(.ask(selection: selected))
@@ -377,7 +516,11 @@ final class Dictation {
     }
 
     private func execute(_ id: JobID) async {
+        var liveSessionConsumed = false
         defer {
+            if !liveSessionConsumed {
+                cancelJobLiveSession(jobs[id]?.liveSessionTask)
+            }
             jobs[id]?.siteTask?.cancel()
             jobs[id]?.contextTask?.cancel()
             jobs[id] = nil
@@ -470,12 +613,32 @@ final class Dictation {
             } else {
                 onPartialAnswer = nil
             }
+            var activeLiveSession: (any TranscriptionSession)?
+            if let liveTask = job.liveSessionTask {
+                if job.liveSetup == setup, job.liveProxy == prefs.proxy {
+                    if let live = await liveTask.value {
+                        liveSessionConsumed = true
+                        if cancelled.contains(id) || Task.isCancelled {
+                            live.pumpTask.cancel()
+                            await live.session.cancel()
+                            throw PipelineFailure(reason: .cancelled, stage: .transcribing, transcript: nil)
+                        }
+                        activeLiveSession = DrainedTranscriptionSession(live: live)
+                    } else {
+                        liveSessionConsumed = true
+                    }
+                } else {
+                    liveSessionConsumed = true
+                    cancelJobLiveSession(liveTask)
+                }
+            }
             let result = try await pipeline.run(job.audio, job.request, context,
                                                 budget: Self.aiBudget(for: setup, audio: job.audio.length,
                                                                       request: job.request),
                                                 resolveTone: resolveTone,
                                                 resolveContext: resolveContext,
-                                                onPartialAnswer: onPartialAnswer) { stage in
+                                                onPartialAnswer: onPartialAnswer,
+                                                liveSession: activeLiveSession) { stage in
                 Task { @MainActor [weak self] in self?.setStage(stage, for: id) }
             }
             let wasStreamingAnswer = (streamingAnswerJobID == id)
@@ -570,6 +733,24 @@ final class Dictation {
         if contextCapture?.recording == id {
             contextCapture?.task.cancel()
             contextCapture = nil
+        }
+    }
+
+    private func cancelLiveRecording(for id: RecordingID? = nil) {
+        guard let live = liveRecording, id == nil || live.recording == id else { return }
+        liveRecording = nil
+        live.bridge.cancel()
+        cancelJobLiveSession(live.task)
+    }
+
+    private func cancelJobLiveSession(_ task: Task<LiveSessionResult?, Never>?) {
+        guard let task else { return }
+        task.cancel()
+        Task {
+            if let started = await task.value {
+                started.pumpTask.cancel()
+                await started.session.cancel()
+            }
         }
     }
 

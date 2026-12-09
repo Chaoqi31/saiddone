@@ -113,6 +113,7 @@ public actor Engines {
 
     public nonisolated let files: ModelFiles
     private let makeSession: @Sendable (Proxy?) -> URLSession
+    private let makeTranscriber: (@Sendable (SpeechSetup, Proxy?) -> (any Transcriber)?)?
     private let idleTimeout: Duration?
     private let readyCache = OSAllocatedUnfairLock<ReadyCacheEntry?>(initialState: nil)
     private var speech: (setup: SpeechSetup, engine: any Transcriber)?
@@ -133,9 +134,11 @@ public actor Engines {
     public static var canRunOnDeviceAI: Bool { MLXChatModel.canRun }
 
     init(files: ModelFiles, makeSession: @escaping @Sendable (Proxy?) -> URLSession,
-         idleTimeout: Duration? = Engines.defaultIdleTimeout) {
+         idleTimeout: Duration? = Engines.defaultIdleTimeout,
+         makeTranscriber: (@Sendable (SpeechSetup, Proxy?) -> (any Transcriber)?)? = nil) {
         self.files = files
         self.makeSession = makeSession
+        self.makeTranscriber = makeTranscriber
         self.idleTimeout = idleTimeout
         let monitor = MemoryPressureMonitor()
         self.memoryPressureMonitor = monitor
@@ -239,21 +242,39 @@ public actor Engines {
         await syncRuntimeProxy(runtimeProxy, on: speechEngine)
         let aiEngine = chatModel(setup.ai)
         scheduleIdleEvictionIfNeeded()
-        async let warmSpeech: Void = {
+        async let speechReady: Bool = {
             if let local = speechEngine as? any LocalEngine {
-                try? await local.load()
+                return (try? await local.load()) != nil
             } else if case let .cloud(endpoint) = setup.speech.engine {
                 await self.prime(endpoint, key: setup.speech.key, proxy: setup.speech.proxy)
+                return true
+            } else {
+                return true
             }
         }()
-        async let warmAI: Void = {
+        async let aiReady: Bool = {
             if let local = aiEngine as? any LocalEngine {
-                try? await local.load()
+                return (try? await local.load()) != nil
             } else if case let .cloud(endpoint) = setup.ai.engine {
                 await self.prime(endpoint, key: setup.ai.key, proxy: setup.ai.proxy)
+                return true
+            } else {
+                return true
             }
         }()
-        _ = await (warmSpeech, warmAI)
+        let (speechLoaded, aiLoaded) = await (speechReady, aiReady)
+        if speechLoaded, aiLoaded,
+           speech?.setup == setup.speech,
+           ai?.setup == setup.ai,
+           !(speechEngine is Qwen3ASRTranscriber && qwenRuntimeProxy != runtimeProxy) {
+            var search: any SearchEngine = NoSearch()
+            if let configured = setup.search {
+                search = TavilySearch(key: configured.key, session: session(configured.proxy),
+                                      endpoint: configured.endpoint ?? TavilySearch.endpoint)
+            }
+            let pipeline = Pipeline(transcriber: speechEngine, chat: aiEngine, search: search)
+            readyCache.withLock { $0 = ReadyCacheEntry(setup: setup, runtimeProxy: runtimeProxy, pipeline: pipeline) }
+        }
     }
 
     /// Releases cached on-device models to free RAM while keeping cloud clients intact.
@@ -321,15 +342,20 @@ public actor Engines {
             return speech.engine
         }
         let previousQwenASR = speech?.engine as? Qwen3ASRTranscriber
-        let engine: any Transcriber = switch setup.engine {
-        case let .whisper(model):
-            WhisperKitTranscriber(model: model, files: files)
-        case let .qwenASR(model):
-            Qwen3ASRTranscriber(model: model, files: files, proxy: runtimeProxy)
-        case let .cloud(endpoint):
-            CloudTranscriber(transport: transport(endpoint, key: setup.key, proxy: setup.proxy), model: endpoint.model)
-        case let .volcengine(appID):
-            VolcengineTranscriber(appID: appID, key: setup.key, session: session(setup.proxy))
+        let engine: any Transcriber
+        if let custom = makeTranscriber?(setup, runtimeProxy) {
+            engine = custom
+        } else {
+            engine = switch setup.engine {
+            case let .whisper(model):
+                WhisperKitTranscriber(model: model, files: files)
+            case let .qwenASR(model):
+                Qwen3ASRTranscriber(model: model, files: files, proxy: runtimeProxy)
+            case let .cloud(endpoint):
+                CloudTranscriber(transport: transport(endpoint, key: setup.key, proxy: setup.proxy), model: endpoint.model)
+            case let .volcengine(appID):
+                VolcengineTranscriber(appID: appID, key: setup.key, session: session(setup.proxy))
+            }
         }
         qwenRuntimeProxy = engine is Qwen3ASRTranscriber ? runtimeProxy : nil
         speech = (setup, engine)

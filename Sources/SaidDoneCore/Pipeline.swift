@@ -7,10 +7,19 @@ public struct RecognitionHints: Equatable, Sendable {
     public var language: Language?
     /// Dictionary terms the engine should expect.
     public var vocabulary: [String]
+    /// Short trailing text from prior streaming clauses (<= 12 chars) appended to steer continuity.
+    public var continuitySuffix: String
 
-    public init(language: Language? = nil, vocabulary: [String] = []) {
+    public init(language: Language? = nil, vocabulary: [String] = [], continuitySuffix: String = "") {
         self.language = language
         self.vocabulary = vocabulary
+        self.continuitySuffix = ClauseStitcher.continuitySuffix(from: continuitySuffix, maxChars: Self.maxContinuitySuffixCharacters)
+    }
+
+    public func withSuffix(_ suffix: String) -> RecognitionHints {
+        var copy = self
+        copy.continuitySuffix = ClauseStitcher.continuitySuffix(from: suffix, maxChars: Self.maxContinuitySuffixCharacters)
+        return copy
     }
 
     /// What Whisper-style engines read as the conversation so far. They continue its language, script and spelling,
@@ -21,6 +30,7 @@ public struct RecognitionHints: Equatable, Sendable {
     /// Whisper truncates overflowing prompts from the front).
     private static let maxPromptCharacters = 200
     private static let maxPromptUTF8Bytes = 360
+    private static let maxContinuitySuffixCharacters = 12
 
     public var prompt: String? {
         let prefix: String
@@ -74,6 +84,12 @@ public struct RecognitionHints: Equatable, Sendable {
             emptyFallback = nil
         }
 
+        let tail = ClauseStitcher.continuitySuffix(from: continuitySuffix, maxChars: Self.maxContinuitySuffixCharacters)
+        let reservedChars = tail.isEmpty ? 0 : tail.count + 1
+        let reservedUTF8 = tail.isEmpty ? 0 : tail.utf8.count + 1
+        let charBudget = max(0, Self.maxPromptCharacters - reservedChars)
+        let utf8Budget = max(0, Self.maxPromptUTF8Bytes - reservedUTF8)
+
         let baseChars = prefix.count + suffix.count
         let baseUTF8 = prefix.utf8.count + suffix.utf8.count
         let sepChars = separator.count
@@ -94,8 +110,8 @@ public struct RecognitionHints: Equatable, Sendable {
             let nextTermsUTF8 = termsUTF8 + trimmed.utf8.count
             let joinChars = nextCount < 2 ? 0 : (nextCount - 2) * sepChars + lastSepChars
             let joinUTF8 = nextCount < 2 ? 0 : (nextCount - 2) * sepUTF8 + lastSepUTF8
-            if baseChars + nextTermsChars + joinChars <= Self.maxPromptCharacters
-                && baseUTF8 + nextTermsUTF8 + joinUTF8 <= Self.maxPromptUTF8Bytes {
+            if baseChars + nextTermsChars + joinChars <= charBudget
+                && baseUTF8 + nextTermsUTF8 + joinUTF8 <= utf8Budget {
                 selected.append(trimmed)
                 termsChars = nextTermsChars
                 termsUTF8 = nextTermsUTF8
@@ -104,10 +120,15 @@ public struct RecognitionHints: Equatable, Sendable {
             }
         }
 
-        guard !selected.isEmpty else { return emptyFallback }
+        guard !selected.isEmpty else {
+            if let fallback = emptyFallback {
+                return tail.isEmpty ? fallback : ClauseStitcher.join([fallback, tail])
+            }
+            return tail.isEmpty ? nil : tail
+        }
         var out = ""
         let totalUTF8 = baseUTF8 + termsUTF8 + (selected.count < 2 ? 0 : (selected.count - 2) * sepUTF8 + lastSepUTF8)
-        out.reserveCapacity(totalUTF8)
+        out.reserveCapacity(totalUTF8 + reservedUTF8)
         out += prefix
         for idx in selected.indices {
             if idx > 0 {
@@ -116,7 +137,7 @@ public struct RecognitionHints: Equatable, Sendable {
             out += selected[idx]
         }
         out += suffix
-        return out
+        return tail.isEmpty ? out : ClauseStitcher.join([out, tail])
     }
 
     private static func trimWhitespace(_ s: String) -> Substring {
@@ -141,6 +162,18 @@ public struct RecognitionHints: Equatable, Sendable {
 /// Speech to text. Adapters own their wire format and map every failure to `EngineError`.
 public protocol Transcriber: Sendable {
     func transcribe(_ audio: AudioSamples, hints: RecognitionHints) async throws(EngineError) -> String
+}
+
+/// Optional streaming capability for speech engines that consume 16 kHz mono PCM chunks while recording.
+public protocol StreamingTranscriber: Transcriber {
+    func startSession(hints: RecognitionHints) async throws(EngineError) -> any TranscriptionSession
+}
+
+/// One in-flight streaming transcription session. Implementations serialize internal work and map failures to `EngineError`.
+public protocol TranscriptionSession: Sendable {
+    func feed(_ samples: [Float]) async
+    func finish() async throws(EngineError) -> String
+    func cancel() async
 }
 
 /// One chat completion. Prompts and reply parsing live in Core, so every engine behaves the same.
@@ -284,7 +317,7 @@ public struct Pipeline: Sendable {
                     stage report: @escaping @Sendable (Stage) -> Void = { _ in })
     async throws(PipelineFailure) -> PipelineResult {
         try await run(audio, request, context, budget: budget, resolveTone: nil, resolveContext: nil,
-                      onPartialAnswer: nil, stage: report)
+                      onPartialAnswer: nil, liveSession: nil, stage: report)
     }
 
     public func run(_ audio: AudioSamples, _ request: Request, _ context: JobContext, budget: Duration?,
@@ -292,7 +325,7 @@ public struct Pipeline: Sendable {
                     stage report: @escaping @Sendable (Stage) -> Void = { _ in })
     async throws(PipelineFailure) -> PipelineResult {
         try await run(audio, request, context, budget: budget, resolveTone: nil, resolveContext: resolveContext,
-                      onPartialAnswer: nil, stage: report)
+                      onPartialAnswer: nil, liveSession: nil, stage: report)
     }
 
     public func run(_ audio: AudioSamples, _ request: Request, _ context: JobContext, budget: Duration?,
@@ -301,13 +334,24 @@ public struct Pipeline: Sendable {
                     stage report: @escaping @Sendable (Stage) -> Void = { _ in })
     async throws(PipelineFailure) -> PipelineResult {
         try await run(audio, request, context, budget: budget, resolveTone: resolveTone, resolveContext: resolveContext,
-                      onPartialAnswer: nil, stage: report)
+                      onPartialAnswer: nil, liveSession: nil, stage: report)
     }
 
     public func run(_ audio: AudioSamples, _ request: Request, _ context: JobContext, budget: Duration?,
                     resolveTone: (@Sendable () async -> String?)? = nil,
                     resolveContext: (@Sendable () async -> ActiveContext?)? = nil,
                     onPartialAnswer: (@Sendable (String, String) -> Void)?,
+                    stage report: @escaping @Sendable (Stage) -> Void = { _ in })
+    async throws(PipelineFailure) -> PipelineResult {
+        try await run(audio, request, context, budget: budget, resolveTone: resolveTone, resolveContext: resolveContext,
+                      onPartialAnswer: onPartialAnswer, liveSession: nil, stage: report)
+    }
+
+    public func run(_ audio: AudioSamples, _ request: Request, _ context: JobContext, budget: Duration?,
+                    resolveTone: (@Sendable () async -> String?)? = nil,
+                    resolveContext: (@Sendable () async -> ActiveContext?)? = nil,
+                    onPartialAnswer: (@Sendable (String, String) -> Void)? = nil,
+                    liveSession: (any TranscriptionSession)?,
                     stage report: @escaping @Sendable (Stage) -> Void = { _ in })
     async throws(PipelineFailure) -> PipelineResult {
         let clock = ContinuousClock()
@@ -321,17 +365,31 @@ public struct Pipeline: Sendable {
             resolvedContext = context.activeContext
         }
         let activeContext = resolvedContext?.isEmpty == false ? resolvedContext : nil
-        if Task.isCancelled { throw PipelineFailure(reason: .cancelled, stage: .transcribing, transcript: nil) }
+        if Task.isCancelled {
+            if let liveSession { await liveSession.cancel() }
+            throw PipelineFailure(reason: .cancelled, stage: .transcribing, transcript: nil)
+        }
 
-        let vocabulary = Self.mergedVocabulary(lexicon: context.lexicon.recognitionHints(),
-                                               entities: activeContext?.entities ?? [])
         let raw: String
         do {
-            raw = try await transcriber.transcribe(
-                audio.trimmedSilence(),
-                hints: RecognitionHints(language: context.language, vocabulary: vocabulary))
-        } catch {
+            if let liveSession {
+                raw = try await withTaskCancellationHandler {
+                    try await liveSession.finish()
+                } onCancel: {
+                    Task { await liveSession.cancel() }
+                }
+            } else {
+                let vocabulary = Self.mergedVocabulary(lexicon: context.lexicon.recognitionHints(),
+                                                       entities: activeContext?.entities ?? [])
+                raw = try await transcriber.transcribe(
+                    audio.trimmedSilence(),
+                    hints: RecognitionHints(language: context.language, vocabulary: vocabulary))
+            }
+        } catch let error as EngineError {
             throw PipelineFailure(reason: Failure(error), stage: .transcribing, transcript: nil)
+        } catch {
+            let reason: Failure = Task.isCancelled ? .cancelled : .badResponse
+            throw PipelineFailure(reason: reason, stage: .transcribing, transcript: nil)
         }
         if Task.isCancelled { throw PipelineFailure(reason: .cancelled, stage: .transcribing, transcript: nil) }
 
@@ -412,7 +470,7 @@ public struct Pipeline: Sendable {
     }
 
     /// Merges explicit dictionary hints ahead of transient screen entities, deduplicating case-insensitively.
-    static func mergedVocabulary(lexicon: [String], entities: [String]) -> [String] {
+    public static func mergedVocabulary(lexicon: [String], entities: [String]) -> [String] {
         guard !entities.isEmpty else { return lexicon }
         var seen: Set<String> = []
         seen.reserveCapacity(lexicon.count + entities.count)
@@ -506,9 +564,9 @@ private final class ActiveFlag: @unchecked Sendable {
     }
 }
 
-enum Deadline {
+public enum Deadline {
     /// Returns `operation`'s value, or nil if `budget` passes (or the calling task is cancelled) first.
-    static func race<T: Sendable>(_ budget: Duration, _ operation: @escaping @Sendable () async -> T) async -> T? {
+    public static func race<T: Sendable>(_ budget: Duration, _ operation: @escaping @Sendable () async -> T) async -> T? {
         let gate = RaceGate<T?>()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in

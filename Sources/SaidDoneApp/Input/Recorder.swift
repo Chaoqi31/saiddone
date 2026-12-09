@@ -93,11 +93,12 @@ final class Recorder {
     /// chosen device is not connected. The engine comes up off the main thread, so a Bluetooth headset cannot
     /// freeze the app while Core Audio renegotiates.
     @discardableResult
-    func start(_ choice: MicrophoneChoice) async throws(CaptureError) -> Bool {
+    func start(_ choice: MicrophoneChoice,
+               onSamples: (@Sendable ([Float]) -> Void)? = nil) async throws(CaptureError) -> Bool {
         meterTask?.cancel()
         meterTask = nil
         let targetGeneration = beginTransition(for: .recording)
-        let substituted = try await listen(choice, keep: true, generation: targetGeneration)
+        let substituted = try await listen(choice, keep: true, generation: targetGeneration, onSamples: onSamples)
         guard generation == targetGeneration, state == .starting(.recording) else { return substituted }
         state = .recording
         return substituted
@@ -152,7 +153,8 @@ final class Recorder {
         return generation
     }
 
-    private func listen(_ choice: MicrophoneChoice, keep: Bool, generation targetGeneration: Int) async throws(CaptureError) -> Bool {
+    private func listen(_ choice: MicrophoneChoice, keep: Bool, generation targetGeneration: Int,
+                        onSamples: (@Sendable ([Float]) -> Void)? = nil) async throws(CaptureError) -> Bool {
         guard isAuthorized() else {
             if generation == targetGeneration {
                 state = .idle
@@ -161,7 +163,7 @@ final class Recorder {
         }
         if deviceListener != nil { refreshDevices() }
         let resolution = choice.resolve(devices, systemDefault: systemDefault)
-        let capture = Capture(keep: keep) { [weak self] level in
+        let capture = Capture(keep: keep, onSamples: onSamples) { [weak self] level in
             Task { @MainActor in self?.push(level, for: targetGeneration) }
         }
         self.capture = capture
@@ -566,6 +568,7 @@ private final class AudioEngineController: RecorderBackend, @unchecked Sendable 
 final class Capture: @unchecked Sendable {
     private let lock = NSLock()
     private let keep: Bool
+    private let onSamples: (@Sendable ([Float]) -> Void)?
     private let onLevel: @Sendable (Float) -> Void
     private var resampler: Resampler?
     private var sourceRate: Double = 0
@@ -574,8 +577,11 @@ final class Capture: @unchecked Sendable {
     private var envelope: Float = 0
     private var muted = false
 
-    init(keep: Bool, onLevel: @escaping @Sendable (Float) -> Void) {
+    init(keep: Bool,
+         onSamples: (@Sendable ([Float]) -> Void)? = nil,
+         onLevel: @escaping @Sendable (Float) -> Void) {
         self.keep = keep
+        self.onSamples = onSamples
         self.onLevel = onLevel
         if keep {
             // Pre-size for 16 s of 16 kHz mono audio so typical utterances avoid repeated realloc+copy on the audio thread.
@@ -592,19 +598,28 @@ final class Capture: @unchecked Sendable {
     }
 
     func append(_ buffer: AVAudioPCMBuffer) {
-        let level: Float? = lock.withLock {
+        let (level, streamed): (Float?, [Float]?) = lock.withLock {
             if muted {
                 envelope = 0
-                return 0
+                return (0, nil)
             }
             let format = buffer.format
             if resampler == nil || format.sampleRate != sourceRate || format.channelCount != sourceChannels {
                 adopt(format)
             }
             var computedLevel: Float?
+            var copiedChunk: [Float]?
+            let wantsStream = keep && onSamples != nil
             resampler?.convert(buffer) { chunk in
                 guard !chunk.isEmpty, let base = chunk.baseAddress else { return }
                 if keep { samples.append(contentsOf: chunk) }
+                if wantsStream {
+                    if copiedChunk == nil {
+                        copiedChunk = Array(chunk)
+                    } else {
+                        copiedChunk?.append(contentsOf: chunk)
+                    }
+                }
                 // Instant attack, ~180 ms release: bars rise with speech and hold between syllables.
                 var rms: Float = 0
                 vDSP_rmsqv(base, 1, &rms, vDSP_Length(chunk.count))
@@ -612,8 +627,9 @@ final class Capture: @unchecked Sendable {
                 envelope += (rms - envelope) * (rms > envelope ? 1 : 1 - expf(-seconds / 0.18))
                 computedLevel = min(1, (envelope * 6).squareRoot())
             }
-            return computedLevel
+            return (computedLevel, copiedChunk)
         }
+        if let streamed, let onSamples { onSamples(streamed) }
         if let level { onLevel(level) }
     }
 
