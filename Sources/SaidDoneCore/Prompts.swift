@@ -30,12 +30,16 @@ public struct PromptContext: Equatable, Sendable {
     public var tone: String?
     /// Canonical spellings from the dictionary.
     public var terms: [String]
+    /// Transient screen/cursor context; always placed in the user message, never in system.
+    public var activeContext: ActiveContext?
 
-    public init(spokenLanguage: Language? = nil, profile: String = "", tone: String? = nil, terms: [String] = []) {
+    public init(spokenLanguage: Language? = nil, profile: String = "", tone: String? = nil, terms: [String] = [],
+                activeContext: ActiveContext? = nil) {
         self.spokenLanguage = spokenLanguage
         self.profile = profile
         self.tone = tone
         self.terms = terms
+        self.activeContext = activeContext
     }
 
     public static let none = PromptContext()
@@ -65,6 +69,12 @@ public struct PromptContext: Equatable, Sendable {
         let dynamic = block
         return dynamic.isEmpty ? staticRules : staticRules + "\n\n" + dynamic
     }
+
+    /// Prepends transient screen/cursor context to the user message so the system prompt prefix stays byte-identical.
+    func prependContext(to user: String) -> String {
+        guard let contextBlock = activeContext?.promptBlock, !contextBlock.isEmpty else { return user }
+        return contextBlock + "\n\n" + user
+    }
 }
 
 /// What a cleanup reply turned out to be.
@@ -79,9 +89,10 @@ public enum Parsed: Equatable, Sendable {
 /// Voice Input: clean up a transcript without changing what was said.
 public enum Polish {
     public static func prompt(_ transcript: String, _ context: PromptContext) -> Prompt {
-        Prompt(system: context.append(to: rules),
-               user: "<transcription>\n\(transcript)\n</transcription>\n\nOutput only the cleaned transcript.",
-               maxOutputTokens: Prompt.cleanupBudget(for: transcript))
+        let body = "<transcription>\n\(transcript)\n</transcription>\n\nOutput only the cleaned transcript."
+        return Prompt(system: context.append(to: rules),
+                      user: context.prependContext(to: body),
+                      maxOutputTokens: Prompt.cleanupBudget(for: transcript))
     }
 
     public static func parse(_ reply: String, source: String) -> Parsed {
@@ -103,8 +114,10 @@ public enum Polish {
     ## 清理与自纠
     - 删口头禅与停顿填充（嗯/呃/额/喔/唉/诶/哎/哈/嘛/呐/那个/那个啥/就是/就是说/还有就是/然后[作连接口头禅时]/的话/um/uh/like/you know/I mean）及无语义犹豫词（怎么说呢/让我想想/等一下/反正是）；承载真实语义时必须保留（如"咖啡或者茶"、真实条件"不然会超时"、真实顺序"然后"、礼貌词"请/谢谢"、疑问或自然语气词"呢？/吧/啊"）。
     - 自我纠正：遇到改口（不对/不是/那个不对/等等/重来/应该说/算了/no wait/actually/scratch that/never mind/instead），只删掉被推翻的旧部分（保留未被推翻的主语与前文），保留最终说法；若句尾取消整条前文且后面没有新内容（如"…算了""…不用了""…不要发""…cancel that""…never mind"），代表整条语音作废，必须全部清空并只输出 EMPTY。
+    - 旁白与乱序：说话者临时补充给整理层的背景旁白（如“顺便提个背景…”）只作语境参考而不硬塞进正文；想法先后杂乱时按逻辑理顺，但不增删核心信息点。
 
     ## 结构、格式与纠错
+    - 若提供了 <context>（光标前后文与窗口信息），仅用于衔接开头大小写/空格/标点、校准专有名词和消除指代歧义，绝不把 <context> 原文抄进输出。
     - 3 个及以上并列项或步骤整理为编号列表（1. 2. 3.）；引导句或收件人必须保留在列表前一行，绝不编造未说出的引导句；1–2 项保持行内。列表项保持动作完整，转述给收件人的消息把"他/她"改为"你"（"提醒他下周一有个评审会"→"提醒你下周一有个评审会"）。
     - 超过两个语义单元的长文本用空行分段，禁止输出一整坨不分段的流水账；明显是邮件/消息草稿时仅保留说话者说出的收件人、问候和落款。
     - 口语标点与排版指令转符号（逗号→，、句号→。、问号→？、感叹号→！、冒号→：、换行→\\n、新段落→\\n\\n，英文 comma/period/question mark/new line/new paragraph 同理）。
@@ -159,8 +172,9 @@ public enum Translate {
         - 把清理后的全部意思翻译成 \(name)，不要遗漏任何有效信息。
         - 只输出最终译文；不要输出源文、解释、前言、标签或 markdown 代码块。
         """
+        let body = "<transcription>\n\(transcript)\n</transcription>\n\nOutput only the final \(name) translation."
         return Prompt(system: context.append(to: rules),
-                      user: "<transcription>\n\(transcript)\n</transcription>\n\nOutput only the final \(name) translation.",
+                      user: context.prependContext(to: body),
                       maxOutputTokens: Prompt.cleanupBudget(for: transcript))
     }
 
@@ -192,7 +206,7 @@ public enum Ask {
             """
         }
         system = context.append(to: system)
-        var user = "<request>\n\(request)\n</request>"
+        var user = context.prependContext(to: "<request>\n\(request)\n</request>")
         if !selection.isEmpty { user += "\n\n<selection>\n\(selection)\n</selection>" }
         if !results.isEmpty {
             let pages = results.map { "- [\($0.title)](\($0.url))\n  \($0.snippet)" }.joined(separator: "\n")

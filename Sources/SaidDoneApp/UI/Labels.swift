@@ -166,6 +166,16 @@ extension InterfaceLanguage {
     }
 }
 
+extension ScreenContextMode {
+    var label: String {
+        switch self {
+        case .off: tr("Off")
+        case .cursor: tr("Cursor & window")
+        case .window: tr("Visible window")
+        }
+    }
+}
+
 extension SpokenLanguage {
     var label: String { language?.endonym ?? tr("Detect automatically") }
 }

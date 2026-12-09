@@ -22,6 +22,8 @@ public struct Preferences: Codable, Equatable, Sendable {
     /// A daily, data-free version ping to GitHub. Off makes a fully local install reach no one.
     public var checkForUpdates = true
     public var personalization = Personalization()
+    public var screenContext: ScreenContextMode = .cursor
+    public var shareContextWithCloud = true
     public var onboardingCompleted = false
 
     public init() {}

@@ -237,12 +237,15 @@ public struct JobContext: Equatable, Sendable {
     public var profile: String
     public var tone: String?
     public var lexicon: Lexicon
+    public var activeContext: ActiveContext?
 
-    public init(language: Language? = nil, profile: String = "", tone: String? = nil, lexicon: Lexicon = Lexicon()) {
+    public init(language: Language? = nil, profile: String = "", tone: String? = nil, lexicon: Lexicon = Lexicon(),
+                activeContext: ActiveContext? = nil) {
         self.language = language
         self.profile = profile
         self.tone = tone
         self.lexicon = lexicon
+        self.activeContext = activeContext
     }
 }
 
@@ -275,23 +278,42 @@ public struct Pipeline: Sendable {
     public func run(_ audio: AudioSamples, _ request: Request, _ context: JobContext, budget: Duration?,
                     stage report: @escaping @Sendable (Stage) -> Void = { _ in })
     async throws(PipelineFailure) -> PipelineResult {
-        try await run(audio, request, context, budget: budget, resolveTone: nil, stage: report)
+        try await run(audio, request, context, budget: budget, resolveTone: nil, resolveContext: nil, stage: report)
+    }
+
+    public func run(_ audio: AudioSamples, _ request: Request, _ context: JobContext, budget: Duration?,
+                    resolveContext: (@Sendable () async -> ActiveContext?)?,
+                    stage report: @escaping @Sendable (Stage) -> Void = { _ in })
+    async throws(PipelineFailure) -> PipelineResult {
+        try await run(audio, request, context, budget: budget, resolveTone: nil, resolveContext: resolveContext,
+                      stage: report)
     }
 
     public func run(_ audio: AudioSamples, _ request: Request, _ context: JobContext, budget: Duration?,
                     resolveTone: (@Sendable () async -> String?)?,
+                    resolveContext: (@Sendable () async -> ActiveContext?)? = nil,
                     stage report: @escaping @Sendable (Stage) -> Void = { _ in })
     async throws(PipelineFailure) -> PipelineResult {
         let clock = ContinuousClock()
         let start = clock.now
 
         report(.transcribing)
+        let resolvedContext: ActiveContext?
+        if let resolveContext {
+            resolvedContext = await resolveContext()
+        } else {
+            resolvedContext = context.activeContext
+        }
+        let activeContext = resolvedContext?.isEmpty == false ? resolvedContext : nil
+        if Task.isCancelled { throw PipelineFailure(reason: .cancelled, stage: .transcribing, transcript: nil) }
+
+        let vocabulary = Self.mergedVocabulary(lexicon: context.lexicon.recognitionHints(),
+                                               entities: activeContext?.entities ?? [])
         let raw: String
         do {
             raw = try await transcriber.transcribe(
                 audio.trimmedSilence(),
-                hints: RecognitionHints(language: context.language,
-                                        vocabulary: context.lexicon.recognitionHints()))
+                hints: RecognitionHints(language: context.language, vocabulary: vocabulary))
         } catch {
             throw PipelineFailure(reason: Failure(error), stage: .transcribing, transcript: nil)
         }
@@ -311,7 +333,8 @@ public struct Pipeline: Sendable {
             resolvedTone = context.tone
         }
         let prompts = PromptContext(spokenLanguage: context.language, profile: context.profile,
-                                    tone: resolvedTone, terms: context.lexicon.promptTerms())
+                                    tone: resolvedTone, terms: context.lexicon.promptTerms(),
+                                    activeContext: activeContext)
         let stage: Stage
         let prompt: Prompt
         let parse: @Sendable (String) -> Output?
@@ -359,6 +382,26 @@ public struct Pipeline: Sendable {
             }
         }
         throw PipelineFailure(reason: .emptyReply, stage: stage, transcript: transcript)
+    }
+
+    /// Merges explicit dictionary hints ahead of transient screen entities, deduplicating case-insensitively.
+    static func mergedVocabulary(lexicon: [String], entities: [String]) -> [String] {
+        guard !entities.isEmpty else { return lexicon }
+        var seen: Set<String> = []
+        seen.reserveCapacity(lexicon.count + entities.count)
+        var merged: [String] = []
+        merged.reserveCapacity(lexicon.count + entities.count)
+        for term in lexicon {
+            let key = term.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty else { continue }
+            if seen.insert(key).inserted { merged.append(term) }
+        }
+        for entity in entities {
+            let key = entity.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty else { continue }
+            if seen.insert(key).inserted { merged.append(entity) }
+        }
+        return merged
     }
 
     /// nil = empty reply for real speech (retry).

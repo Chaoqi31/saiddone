@@ -254,6 +254,13 @@
 /* Personalization */
 "About you" = "关于你";
 "Helps the AI get your field’s words right. For example: “iOS developer, I mix English tech terms into Chinese.”" = "帮助 AI 写对你所在领域的用词。例如：“iOS 开发者，说中文时夹杂英文技术术语。”";
+"Screen context" = "屏幕上下文";
+"Include" = "读取范围";
+"Off" = "关闭";
+"Cursor & window" = "光标与窗口";
+"Visible window" = "可见窗口内容";
+"Use with cloud AI" = "允许云端 AI 使用";
+"Reads nearby text via Accessibility to match casing, names, and context. Password fields and password managers are always skipped; nothing is saved or screenshotted." = "通过辅助功能读取光标附近文字，以匹配大小写、专有名词与上下文。密码框与密码管理器始终跳过；不会截图，也不会保存。";
 "Tone" = "语气";
 "For example: friendly and concise" = "例如：友好、简洁";
 "How your text should sound. Leave it empty to keep the tone you speak in." = "希望文字呈现的语气。留空则保持你说话时的语气。";

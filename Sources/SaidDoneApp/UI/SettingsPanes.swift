@@ -212,6 +212,18 @@ struct PersonalizationPane: View {
                 Text(tr("Helps the AI get your field’s words right. For example: “iOS developer, I mix English tech terms into Chinese.”"))
             }
             Section {
+                Picker(tr("Include"), selection: $settings.prefs.screenContext) {
+                    ForEach(ScreenContextMode.allCases, id: \.self) { Text(verbatim: $0.label).tag($0) }
+                }
+                if settings.prefs.screenContext != .off {
+                    Toggle(tr("Use with cloud AI"), isOn: $settings.prefs.shareContextWithCloud)
+                }
+            } header: {
+                Text(tr("Screen context"))
+            } footer: {
+                Text(tr("Reads nearby text via Accessibility to match casing, names, and context. Password fields and password managers are always skipped; nothing is saved or screenshotted."))
+            }
+            Section {
                 TextField(tr("Tone"), text: $settings.prefs.personalization.defaultTone,
                           prompt: Text(tr("For example: friendly and concise")))
             } header: {

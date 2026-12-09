@@ -48,8 +48,11 @@ final class Dictation {
     private var stage: Stage?
     @ObservationIgnored private var jobs: [JobID: Job] = [:]
     @ObservationIgnored private var cancelled: Set<JobID> = []
+    typealias ContextCapture = @Sendable (String?, String?, pid_t?, ScreenContextMode) async -> ActiveContext
+
     @ObservationIgnored private var running: (id: JobID, task: Task<Void, Never>)?
     @ObservationIgnored private var selection: (recording: RecordingID, task: Task<String, Never>)?
+    @ObservationIgnored private var contextCapture: (recording: RecordingID, task: Task<ActiveContext, Never>)?
     @ObservationIgnored private var pendingAskSelections: [JobID: Task<String, Never>] = [:]
     @ObservationIgnored private var startRecordingTask: Task<Void, Never>?
     @ObservationIgnored private var longestRecordingTask: Task<Void, Never>?
@@ -74,6 +77,8 @@ final class Dictation {
         /// The browser tab's address when known upfront (retry), or resolved concurrently via `siteTask` while ASR runs.
         let site: String?
         let siteTask: Task<String?, Never>?
+        /// Off-main screen/cursor context captured when recording began.
+        let contextTask: Task<ActiveContext, Never>?
         /// Concurrent history row + audio persistence; always awaited before `history.close`.
         let historyOpenTask: Task<Void, Never>?
     }
@@ -87,9 +92,13 @@ final class Dictation {
     private let inserter: Inserter
     private let answers: AnswerPanel
     private let setup: SetupStatus
+    private let contextProbe: ContextCapture
 
     init(settings: SettingsStore, vault: Vault, dictionary: DictionaryStore, history: HistoryStore, engines: Engines,
-         recorder: Recorder, inserter: Inserter, answers: AnswerPanel, setup: SetupStatus) {
+         recorder: Recorder, inserter: Inserter, answers: AnswerPanel, setup: SetupStatus,
+         contextProbe: @escaping ContextCapture = { appName, bundleID, pid, mode in
+             ContextProbe.captureOffMain(appName: appName, bundleID: bundleID, pid: pid, mode: mode)
+         }) {
         self.settings = settings
         self.vault = vault
         self.dictionary = dictionary
@@ -99,6 +108,7 @@ final class Dictation {
         self.inserter = inserter
         self.answers = answers
         self.setup = setup
+        self.contextProbe = contextProbe
         corrections = CorrectionWatcher { [weak self] in self?.learn($0) }
         answers.onCopiedFallback = { [weak self] in self?.show(.copied) }
     }
@@ -150,7 +160,7 @@ final class Dictation {
                 siteTask = nil
             }
             jobs[id] = Job(audio: audio, request: entry.request, app: entry.app, site: nil,
-                           siteTask: siteTask, historyOpenTask: nil)
+                           siteTask: siteTask, contextTask: nil, historyOpenTask: nil)
             raise(.retry(id))
         }
     }
@@ -186,10 +196,12 @@ final class Dictation {
             restoreOutput()
             if selection?.recording == id { selection?.task.cancel() }
             selection = nil
+            cancelContextCapture(for: id)
         case let .runJob(id):
             if cancelled.remove(id) != nil {
                 if let job = jobs[id] {
                     jobs[id]?.siteTask?.cancel()
+                    jobs[id]?.contextTask?.cancel()
                     jobs[id] = nil
                     let retention = settings.prefs.historyRetention
                     let history = self.history
@@ -209,6 +221,7 @@ final class Dictation {
                 cancelled.insert(id)
                 pendingAskSelections.removeValue(forKey: id)?.cancel()
                 jobs[id]?.siteTask?.cancel()
+                jobs[id]?.contextTask?.cancel()
             }
         }
     }
@@ -225,6 +238,13 @@ final class Dictation {
         // recording with the speech already captured.
         recorder.onCaptureLost = { [weak self] in self?.raise(.finish) }
         if mode == .ask { captureSelection(for: id) }
+        let beginPrefs = settings.prefs
+        if beginPrefs.screenContext != .off && (beginPrefs.ai.isLocal || beginPrefs.shareContextWithCloud) {
+            startContextCapture(for: id, mode: beginPrefs.screenContext)
+        } else {
+            contextCapture?.task.cancel()
+            contextCapture = nil
+        }
         // A hands-free recording the user forgot about ends by itself.
         longestRecordingTask?.cancel()
         longestRecordingTask = Task { [weak self] in
@@ -254,11 +274,13 @@ final class Dictation {
             } catch let error as CaptureError {
                 guard !Task.isCancelled, machine.recording?.id == id else { return }
                 cancelRecordingTimers()
+                cancelContextCapture(for: id)
                 raise(.captureFailed(id))
                 return show(.microphoneFailed(error))
             } catch {
                 guard !Task.isCancelled, machine.recording?.id == id else { return }
                 cancelRecordingTimers()
+                cancelContextCapture(for: id)
                 raise(.captureFailed(id))
                 return show(.microphoneFailed(.engineFailed))
             }
@@ -289,14 +311,18 @@ final class Dictation {
         let pid = frontmost?.processIdentifier
         let pendingSelection = selection?.recording == id ? selection?.task : nil
         selection = nil
+        let pendingContext = contextCapture?.recording == id ? contextCapture?.task : nil
+        contextCapture = nil
         guard !audio.isEffectivelySilent else {
+            pendingSelection?.cancel()
+            pendingContext?.cancel()
             log.error("recorder: no speech captured, \(audio.duration, privacy: .public)s peak \(audio.peakRMS, privacy: .public)")
             raise(.jobDropped(job))
             return show(.nothingHeard)
         }
         let prefs = settings.prefs
         let siteTask: Task<String?, Never>?
-        if !prefs.personalization.toneBySite.isEmpty, BrowserSite.isSupportedBrowser(app) {
+        if !prefs.personalization.toneBySite.isEmpty, BrowserSite.isSupportedBrowser(app), pendingContext == nil {
             siteTask = Task.detached(priority: .userInitiated) {
                 BrowserSite.urlOffMain(frontmost: app, pid: pid)
             }
@@ -307,6 +333,7 @@ final class Dictation {
         let submit: (Request) -> Void = { request in
             if self.cancelled.remove(job) != nil {
                 siteTask?.cancel()
+                pendingContext?.cancel()
                 self.raise(.jobDropped(job))
                 return
             }
@@ -317,7 +344,7 @@ final class Dictation {
                 await history.openPendingWithAudio(entry, audio: audio)
             }
             self.jobs[job] = Job(audio: audio, request: request, app: app, site: nil,
-                                 siteTask: siteTask, historyOpenTask: openTask)
+                                 siteTask: siteTask, contextTask: pendingContext, historyOpenTask: openTask)
             self.raise(.jobReady(job))
         }
         switch mode {
@@ -336,6 +363,7 @@ final class Dictation {
                 let selected = await pendingSelection.value
                 if cancelled.remove(job) != nil {
                     siteTask?.cancel()
+                    pendingContext?.cancel()
                     return raise(.jobDropped(job))
                 }
                 submit(.ask(selection: selected))
@@ -346,6 +374,7 @@ final class Dictation {
     private func execute(_ id: JobID) async {
         defer {
             jobs[id]?.siteTask?.cancel()
+            jobs[id]?.contextTask?.cancel()
             jobs[id] = nil
             running = nil
             stage = nil
@@ -371,15 +400,33 @@ final class Dictation {
         let personalization = prefs.personalization
         let jobApp = job.app
         let siteTask = job.siteTask
+        let contextTask = job.contextTask
+        let allowContext = prefs.screenContext != .off && (prefs.ai.isLocal || prefs.shareContextWithCloud)
+        if !allowContext, siteTask == nil, personalization.toneBySite.isEmpty {
+            contextTask?.cancel()
+        }
+        let resolveContext: (@Sendable () async -> ActiveContext?)? = if allowContext, let contextTask {
+            {
+                let captured = await contextTask.value
+                return captured.isEmpty ? nil : captured
+            }
+        } else {
+            nil
+        }
         let resolveTone: (@Sendable () async -> String?)? = if let siteTask {
             {
                 let resolvedSite = await siteTask.value
                 return personalization.tone(for: jobApp, site: resolvedSite)
             }
+        } else if let contextTask, !personalization.toneBySite.isEmpty {
+            {
+                let captured = await contextTask.value
+                return personalization.tone(for: jobApp, site: captured.siteDomain)
+            }
         } else {
             nil
         }
-        let initialTone = siteTask == nil ? personalization.tone(for: jobApp, site: job.site) : nil
+        let initialTone = resolveTone == nil ? personalization.tone(for: jobApp, site: job.site) : nil
         let context = JobContext(language: prefs.spokenLanguage.language, profile: personalization.profile,
                                  tone: initialTone, lexicon: dictionary.lexicon)
         var transcript: String?
@@ -405,7 +452,8 @@ final class Dictation {
             let result = try await pipeline.run(job.audio, job.request, context,
                                                 budget: Self.aiBudget(for: setup, audio: job.audio.length,
                                                                       request: job.request),
-                                                resolveTone: resolveTone) { stage in
+                                                resolveTone: resolveTone,
+                                                resolveContext: resolveContext) { stage in
                 Task { @MainActor [weak self] in self?.setStage(stage, for: id) }
             }
             if cancelled.remove(id) != nil || Task.isCancelled {
@@ -472,6 +520,25 @@ final class Dictation {
     private func captureSelection(for id: RecordingID) {
         selection?.task.cancel()
         selection = (id, Task { await inserter.selectedText() })
+    }
+
+    private func startContextCapture(for id: RecordingID, mode: ScreenContextMode) {
+        contextCapture?.task.cancel()
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        let appName = frontmost?.localizedName
+        let bundleID = frontmost?.bundleIdentifier
+        let pid = frontmost?.processIdentifier
+        let probe = contextProbe
+        contextCapture = (id, Task.detached(priority: .userInitiated) {
+            await probe(appName, bundleID, pid, mode)
+        })
+    }
+
+    private func cancelContextCapture(for id: RecordingID) {
+        if contextCapture?.recording == id {
+            contextCapture?.task.cancel()
+            contextCapture = nil
+        }
     }
 
     private func cancelRecordingTimers() {
