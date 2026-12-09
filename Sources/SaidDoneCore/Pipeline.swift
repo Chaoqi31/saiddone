@@ -23,44 +23,118 @@ public struct RecognitionHints: Equatable, Sendable {
     private static let maxPromptUTF8Bytes = 360
 
     public var prompt: String? {
-        let terms = vocabulary
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        func join(_ items: [String], _ separator: String, _ last: String) -> String {
-            items.count < 2 ? items.joined() : items.dropLast().joined(separator: separator) + last + items.last!
+        let prefix: String
+        let separator: String
+        let lastSeparator: String
+        let suffix: String
+        let emptyFallback: String?
+
+        switch language?.rawValue {
+        case "zh":
+            prefix = "我们刚才聊到了 "
+            separator = "、"
+            lastSeparator = " 和 "
+            suffix = "。"
+            emptyFallback = "以下是普通话的句子。"
+        case "ja":
+            prefix = "先ほど "
+            separator = "、"
+            lastSeparator = " と "
+            suffix = " について話しました。"
+            emptyFallback = nil
+        case "ko":
+            prefix = "방금 "
+            separator = ", "
+            lastSeparator = " 및 "
+            suffix = "에 대해 이야기했습니다."
+            emptyFallback = nil
+        case "es":
+            prefix = "Acabamos de hablar sobre "
+            separator = ", "
+            lastSeparator = " y "
+            suffix = "."
+            emptyFallback = nil
+        case "fr":
+            prefix = "Nous venons de parler de "
+            separator = ", "
+            lastSeparator = " et "
+            suffix = "."
+            emptyFallback = nil
+        case "de":
+            prefix = "Wir haben gerade über "
+            separator = ", "
+            lastSeparator = " und "
+            suffix = " gesprochen."
+            emptyFallback = nil
+        default:
+            prefix = "We just talked about "
+            separator = ", "
+            lastSeparator = " and "
+            suffix = "."
+            emptyFallback = nil
         }
-        func render(_ items: [String]) -> String? {
-            switch language?.rawValue {
-            case "zh":
-                return items.isEmpty ? "以下是普通话的句子。" : "我们刚才聊到了 \(join(items, "、", " 和 "))。"
-            case "en":
-                return items.isEmpty ? nil : "We just talked about \(join(items, ", ", " and "))."
-            case "ja":
-                return items.isEmpty ? nil : "先ほど \(join(items, "、", " と ")) について話しました。"
-            case "ko":
-                return items.isEmpty ? nil : "방금 \(join(items, ", ", " 및 "))에 대해 이야기했습니다."
-            case "es":
-                return items.isEmpty ? nil : "Acabamos de hablar sobre \(join(items, ", ", " y "))."
-            case "fr":
-                return items.isEmpty ? nil : "Nous venons de parler de \(join(items, ", ", " et "))."
-            case "de":
-                return items.isEmpty ? nil : "Wir haben gerade über \(join(items, ", ", " und ")) gesprochen."
-            default:
-                return items.isEmpty ? nil : "We just talked about \(join(items, ", ", " and "))."
-            }
-        }
-        var selected: [String] = []
-        for term in terms {
-            let candidate = selected + [term]
-            if let rendered = render(candidate),
-               rendered.count <= Self.maxPromptCharacters,
-               rendered.utf8.count <= Self.maxPromptUTF8Bytes {
-                selected = candidate
+
+        let baseChars = prefix.count + suffix.count
+        let baseUTF8 = prefix.utf8.count + suffix.utf8.count
+        let sepChars = separator.count
+        let sepUTF8 = separator.utf8.count
+        let lastSepChars = lastSeparator.count
+        let lastSepUTF8 = lastSeparator.utf8.count
+
+        var selected: [Substring] = []
+        selected.reserveCapacity(min(vocabulary.count, 32))
+        var termsChars = 0
+        var termsUTF8 = 0
+
+        for raw in vocabulary {
+            let trimmed = Self.trimWhitespace(raw)
+            guard !trimmed.isEmpty else { continue }
+            let nextCount = selected.count + 1
+            let nextTermsChars = termsChars + trimmed.count
+            let nextTermsUTF8 = termsUTF8 + trimmed.utf8.count
+            let joinChars = nextCount < 2 ? 0 : (nextCount - 2) * sepChars + lastSepChars
+            let joinUTF8 = nextCount < 2 ? 0 : (nextCount - 2) * sepUTF8 + lastSepUTF8
+            if baseChars + nextTermsChars + joinChars <= Self.maxPromptCharacters
+                && baseUTF8 + nextTermsUTF8 + joinUTF8 <= Self.maxPromptUTF8Bytes {
+                selected.append(trimmed)
+                termsChars = nextTermsChars
+                termsUTF8 = nextTermsUTF8
             } else {
                 break
             }
         }
-        return render(selected)
+
+        guard !selected.isEmpty else { return emptyFallback }
+        var out = ""
+        let totalUTF8 = baseUTF8 + termsUTF8 + (selected.count < 2 ? 0 : (selected.count - 2) * sepUTF8 + lastSepUTF8)
+        out.reserveCapacity(totalUTF8)
+        out += prefix
+        for idx in selected.indices {
+            if idx > 0 {
+                out += (idx == selected.count - 1) ? lastSeparator : separator
+            }
+            out += selected[idx]
+        }
+        out += suffix
+        return out
+    }
+
+    private static func trimWhitespace(_ s: String) -> Substring {
+        var start = s.startIndex
+        let endLimit = s.endIndex
+        while start < endLimit && (s[start].isWhitespace || s[start].isNewline) {
+            s.formIndex(after: &start)
+        }
+        var end = endLimit
+        while end > start {
+            let prev = s.index(before: end)
+            if s[prev].isWhitespace || s[prev].isNewline {
+                end = prev
+            } else {
+                break
+            }
+        }
+        return s[start..<end]
     }
 }
 
