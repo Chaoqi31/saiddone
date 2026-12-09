@@ -15,7 +15,7 @@ private struct Bar: View {
 }
 
 @MainActor
-@Suite(.enabled(if: ProcessInfo.processInfo.environment["SAIDDONE_UI"] != nil))
+@Suite(.serialized, .enabled(if: ProcessInfo.processInfo.environment["SAIDDONE_UI"] != nil))
 struct PanelTests {
     @Test func growingContentKeepsTheBottomEdgeAndStaysCentered() throws {
         _ = NSApplication.shared
@@ -47,7 +47,8 @@ struct PanelTests {
         let height = Height()
         let panel = FloatingPanel(Bar(height: height))
         panel.present(at: .bottom)
-        try await Task.sleep(for: .milliseconds(300))
+        try await Task.sleep(for: .milliseconds(320))
+        await Task.yield()
         #expect(panel.isVisible)
         #expect(panel.alphaValue >= 0.99)
 
@@ -56,12 +57,13 @@ struct PanelTests {
         panel.dismiss()
         panel.present(at: .bottom)
         try await Task.sleep(for: .milliseconds(350))
+        await Task.yield()
         #expect(panel.isVisible)
         #expect(panel.alphaValue >= 0.99)
 
-        // And an uncancelled dismiss completes cleanly.
         panel.dismiss()
         try await Task.sleep(for: .milliseconds(350))
+        await Task.yield()
         #expect(!panel.isVisible)
     }
 }

@@ -209,12 +209,14 @@ final class FloatingPanel: NSPanel {
 
     private static let enterDuration: TimeInterval = 0.18
     private static let exitDuration: TimeInterval = 0.14
+    private static let fallbackMargin: TimeInterval = 0.06
 
     private var placement: Placement?
     private var targetArea: NSRect?
     private var needsInitialCenter = false
     private var visibilityGeneration: UInt64 = 0
     private var isDismissing = false
+    private var animationFallback: Task<Void, Never>?
 
     init<Content: View>(_ content: Content) {
         super.init(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: true)
@@ -255,6 +257,9 @@ final class FloatingPanel: NSPanel {
 
     func present(at placement: Placement) {
         visibilityGeneration &+= 1
+        let generation = visibilityGeneration
+        animationFallback?.cancel()
+        animationFallback = nil
         let wasVisible = isVisible
         let wasDismissing = isDismissing
         isDismissing = false
@@ -289,29 +294,19 @@ final class FloatingPanel: NSPanel {
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if !wasVisible {
             if reduceMotion {
-                alphaValue = 1
+                snapAlpha(1)
                 orderFrontRegardless()
             } else {
-                alphaValue = 0
+                snapAlpha(0)
                 orderFrontRegardless()
-                NSAnimationContext.runAnimationGroup { context in
-                    context.duration = Self.enterDuration
-                    context.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1, 0.3, 1)
-                    context.allowsImplicitAnimation = true
-                    self.animator().alphaValue = 1
-                }
+                animateEnter(generation: generation)
             }
         } else if wasDismissing || alphaValue < 0.999 {
             orderFrontRegardless()
             if reduceMotion {
-                alphaValue = 1
+                snapAlpha(1)
             } else {
-                NSAnimationContext.runAnimationGroup { context in
-                    context.duration = Self.enterDuration
-                    context.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1, 0.3, 1)
-                    context.allowsImplicitAnimation = true
-                    self.animator().alphaValue = 1
-                }
+                animateEnter(generation: generation)
             }
         } else {
             orderFrontRegardless()
@@ -321,6 +316,8 @@ final class FloatingPanel: NSPanel {
     func dismiss() {
         visibilityGeneration &+= 1
         let generation = visibilityGeneration
+        animationFallback?.cancel()
+        animationFallback = nil
         guard isVisible else {
             isDismissing = false
             orderOut(nil)
@@ -329,7 +326,7 @@ final class FloatingPanel: NSPanel {
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             isDismissing = false
             orderOut(nil)
-            alphaValue = 1
+            snapAlpha(1)
             return
         }
         isDismissing = true
@@ -340,16 +337,67 @@ final class FloatingPanel: NSPanel {
             self.animator().alphaValue = 0
         } completionHandler: { [weak self] in
             let complete: @MainActor @Sendable () -> Void = {
-                guard let self, self.visibilityGeneration == generation else { return }
-                self.isDismissing = false
-                self.orderOut(nil)
-                self.alphaValue = 1
+                self?.finishDismiss(generation: generation)
             }
             if Thread.isMainThread {
                 MainActor.assumeIsolated(complete)
             } else {
                 Task { @MainActor in complete() }
             }
+        }
+        scheduleFallback(after: Self.exitDuration + Self.fallbackMargin, generation: generation) { [weak self] in
+            self?.finishDismiss(generation: generation)
+        }
+    }
+
+    private func animateEnter(generation: UInt64) {
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = Self.enterDuration
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1, 0.3, 1)
+            context.allowsImplicitAnimation = true
+            self.animator().alphaValue = 1
+        } completionHandler: { [weak self] in
+            let complete: @MainActor @Sendable () -> Void = {
+                guard let self, self.visibilityGeneration == generation else { return }
+                self.animationFallback?.cancel()
+                self.animationFallback = nil
+            }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated(complete)
+            } else {
+                Task { @MainActor in complete() }
+            }
+        }
+        scheduleFallback(after: Self.enterDuration + Self.fallbackMargin, generation: generation) { [weak self] in
+            self?.snapAlpha(1)
+        }
+    }
+
+    private func finishDismiss(generation: UInt64) {
+        guard isDismissing, visibilityGeneration == generation else { return }
+        isDismissing = false
+        animationFallback?.cancel()
+        animationFallback = nil
+        orderOut(nil)
+        snapAlpha(1)
+    }
+
+    private func snapAlpha(_ value: CGFloat) {
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            self.animator().alphaValue = value
+        }
+        alphaValue = value
+    }
+
+    // WindowServer pauses display-link animations while the screen is locked or asleep; bound every fade.
+    private func scheduleFallback(after delay: TimeInterval, generation: UInt64, action: @escaping @MainActor () -> Void) {
+        animationFallback?.cancel()
+        animationFallback = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let self, self.visibilityGeneration == generation else { return }
+            self.animationFallback = nil
+            action()
         }
     }
 
