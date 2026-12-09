@@ -19,6 +19,14 @@ Press fn, speak, and clean, punctuated text appears at your cursor.
 
 [Install guide](INSTALL.md) · [Release notes](RELEASE_NOTES.md)
 
+<br /><br />
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/hud-showcase-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/hud-showcase-light.png" />
+  <img src="assets/screenshots/hud-showcase-light.png" width="840" alt="SaidDone floating VoiceBar across Voice Input, Translation, Ask Anything, and Polishing" />
+</picture>
+
 </div>
 
 ---
@@ -39,6 +47,14 @@ Every shortcut works two ways:
 - **Hold** it while you talk, and let go to finish.
 
 While holding `fn`, add `⇧` or `⌃` to switch to Translation or Ask Anything. `Esc` cancels. You can start the next recording while the last one is still processing; results arrive in order.
+
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/ask-panel-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/ask-panel-light.png" />
+  <img src="assets/screenshots/ask-panel-light.png" width="500" alt="Ask Anything floating answer panel with Markdown formatting, Copy, and Insert" />
+</picture>
+</div>
 
 Also included:
 
@@ -121,6 +137,7 @@ SAIDDONE_KEY_DEEPSEEK=sk-... swift run saiddone-cli run memo.m4a --terms "Vercel
 
 | Command | What it does |
 |---|---|
+| `scripts/check-structure.sh` | Fast architecture, shell hygiene, secret, and workflow YAML gate (<1s). |
 | `scripts/test.sh` | Runs the Swift Testing suite, including with only the Command Line Tools. |
 | `SAIDDONE_UI=1 scripts/test.sh --filter "PanelTests|RenderTests"` | Verifies floating panel sizing and draws every screen in English and Chinese to `/tmp/saiddone-render`. |
 | `scripts/e2e.sh` | Runs every request mode through `saiddone-cli`. `--stub` uses local Whisper with stub AI/search (no cloud key); `--ci` runs a zero-model synthetic-audio smoke check with stub speech, AI, and search. |

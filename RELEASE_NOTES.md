@@ -10,6 +10,9 @@
 
 ## Improved
 
+- **Redesigned floating HUD and motion.** Dynamic-Capsule obsidian voice bar on a fixed transparent stage (zero window-resize jitter), with a 60 fps organic waveform, stage-tinted thinking wave, and screen-lock-safe transitions.
+- **Faster local pipeline and Direct AX insertion.** Native macOS text controls now insert directly through Accessibility without touching the clipboard, and the intermediate text, audio, and WAV stages were optimized up to 80× (`<1 ms` local overhead).
+- **Leaner polish prompt and Zhipu `glm-5.3-flash`.** Cut polish prompt tokens by 54% while improving instruction adherence, and added `glm-5.3-flash` to the Zhipu GLM preset.
 - **Bluetooth headsets work with Automatic microphone.** **Automatic** now follows the Mac's current system input (including AirPods and Bluetooth headsets), and audio engine setup runs off the main thread so Bluetooth handoffs don't freeze the UI.
 - **Lower memory footprint and faster prompt caching.** On-device models cap GPU cache, unload automatically when idle or under macOS memory pressure, and load speech and AI engines concurrently. Static prompt rules now precede dynamic per-app context for better prompt cache hit rates.
 - **Smaller Release binary.** Release builds strip local symbols before signing (~45% smaller app binary) and enforce that MLX's Metal shaders are bundled.
@@ -24,6 +27,8 @@
 - Model downloads through hf-mirror.com that fail on missing file metadata now fall back to Hugging Face directly, so the first-run download works in mainland-China networks.
 - Per-site tone matching now reads browser tab URLs reliably across Safari and Chromium accessibility trees and accepts bare domains like `github.com`.
 - Floating voice bar and Ask answer panel center accurately on first open and follow the active screen.
+- Sub-second spoken replies (such as "谢谢" or "thanks") are no longer clipped as silence by WhisperKit's default 1-second window, and broken local model symlinks recover cleanly on reinstall.
+- Six formally modeled (`TLA+`) session and clipboard concurrency races (including rapid paste restoration, password `ConcealedType` preservation, and user `⌘C` collision) are resolved.
 - Cloud chat endpoints fail fast on offline/DNS errors, retry only transient failures, and handle models that reject reasoning parameters without silently turning thinking back on for reasoning models.
 - `saiddone-cli` reports an unknown `--speech` or `--ai` vendor by name instead of an audio error, and a custom speech endpoint reads the right key.
 - The test suite runs cleanly on macOS Bash 3.2 (both full Xcode and Command Line Tools), CI runs UI snapshots and zero-model end-to-end smoke checks, and `scripts/notarize.sh` stages a proper DMG with inside-out signing.
