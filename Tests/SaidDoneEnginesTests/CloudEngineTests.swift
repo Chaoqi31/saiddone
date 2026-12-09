@@ -221,6 +221,120 @@ struct OpenAICompatibleTests {
         #expect(sent.request.httpMethod == "GET")
         #expect(sent.request.value(forHTTPHeaderField: "Authorization") == nil, "keyless servers get no header")
     }
+
+    @Test func sseParserHandlesDeltasKeepalivesReasoningAndDone() {
+        var parser = SSEParser()
+        #expect(parser.parseLine("") == .ignore)
+        #expect(parser.parseLine(": keep-alive") == .ignore)
+        #expect(parser.parseLine("event: message") == .ignore)
+        #expect(parser.parseLine(#"data: {"choices":[{"delta":{"role":"assistant","content":""}}]}"#) == .ignore)
+        #expect(parser.parseLine(#"data: {"choices":[{"delta":{"reasoning_content":"hidden thought"}}]}"#) == .ignore)
+        #expect(parser.parseLine(#"data: {"choices":[{"delta":{"content":"Hello"}}]}"#) == .delta("Hello"))
+        #expect(parser.parseLine(#"data:{"choices":[{"delta":{"content":" world"}}]}"#) == .delta(" world"))
+        #expect(parser.parseLine(#"data: {"choices":[]}"#) == .ignore)
+        #expect(parser.parseLine("data: [DONE]") == .done)
+        #expect(parser.isDone)
+        #expect(parser.sawDataEvent)
+        #expect(parser.parseLine(#"data: {"choices":[{"delta":{"content":"after done"}}]}"#) == .done)
+    }
+
+    @Test func cloudChatStreamsSSEChunksAndPreservesFallbacks() async throws {
+        // 1. Multi-chunk SSE stream with keepalive, reasoning delta, content chunks, and [DONE].
+        let sseServer = StubServer { _ in
+            .sse([
+                ": OPENROUTER PROCESSING\n\n",
+                "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"hmm\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ANSWER:\\n\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\" streaming\"}}]}\n\n",
+                "data: [DONE]\n\n",
+            ])
+        }
+        let deltas = DeltaCollector()
+        let streamed = try await chat(sseServer, .openAI).streamReply(to: prompt) { deltas.append($0) }
+        #expect(streamed == "ANSWER:\nHello streaming")
+        #expect(deltas.values == ["ANSWER:\n", "Hello", " streaming"])
+        #expect(sseServer.received.first?.json["stream"] as? Bool == true)
+
+        // 2. JSON fallback when server ignores stream: true and replies with application/json.
+        let jsonServer = StubServer { _ in
+            .json(ok, headers: ["Content-Type": "application/json"])
+        }
+        let jsonDeltas = DeltaCollector()
+        let fallback = try await chat(jsonServer, .standard).streamReply(to: prompt) { jsonDeltas.append($0) }
+        #expect(fallback == "Hi.")
+        #expect(jsonDeltas.values == ["Hi."])
+
+        // 3. HTTP 400 reasoning fallback works cleanly over SSE streaming and remembers.
+        let fallbackServer = StubServer { received in
+            if received.json["reasoning_effort"] != nil {
+                return .json(["error": ["message": "Unsupported parameter: 'reasoning_effort'"]], status: 400,
+                             headers: ["Content-Type": "application/json"])
+            }
+            return .sse([
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Stream \"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+                "data: [DONE]\n\n",
+            ])
+        }
+        let fallbackModel = chat(fallbackServer, .openAI)
+        let retryDeltas = DeltaCollector()
+        let firstReply = try await fallbackModel.streamReply(to: prompt) { retryDeltas.append($0) }
+        #expect(firstReply == "Stream ok")
+        #expect(retryDeltas.values == ["Stream ", "ok"])
+        let secondReply = try await fallbackModel.streamReply(to: prompt) { _ in }
+        #expect(secondReply == "Stream ok")
+        #expect(fallbackServer.received.count == 3)
+        #expect(fallbackServer.received[2].json["reasoning_effort"] == nil)
+
+        // 4. HTTP 429 quota exhaustion fails fast with 0 retries over streaming.
+        let quotaServer = StubServer { _ in
+            .json(["error": ["message": "You exceeded your current quota.", "code": "insufficient_quota"]],
+                  status: 429, headers: ["Content-Type": "application/json"])
+        }
+        #expect(await failure { _ = try await chat(quotaServer, .openAI).streamReply(to: prompt) { _ in } }
+                == .rejected("You exceeded your current quota."))
+        #expect(quotaServer.received.count == 1)
+
+        // 5. Transient 500 before any bytes stream retries and succeeds when next attempt streams.
+        let flakyServer = StubServer { [counter = Counter()] _ in
+            counter.next() == 1
+                ? .http(503)
+                : .sse([
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Recovered\"}}]}\n\n",
+                    "data: [DONE]\n\n",
+                ])
+        }
+        let recoveredDeltas = DeltaCollector()
+        let recovered = try await chat(flakyServer, .standard).streamReply(to: prompt) { recoveredDeltas.append($0) }
+        #expect(recovered == "Recovered")
+        #expect(recoveredDeltas.values == ["Recovered"])
+        #expect(flakyServer.received.count == 2)
+
+        // 6. Mid-stream disconnect after emitting a chunk must NOT retry (prevents duplicated output).
+        let dropGate = DispatchSemaphore(value: 0)
+        let midDropServer = StubServer { _ in
+            .sse([
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Partial\"}}]}\n\n",
+            ], failAfterChunks: .networkConnectionLost, waitBeforeFail: dropGate)
+        }
+        let dropDeltas = DeltaCollector()
+        #expect(await failure {
+            _ = try await chat(midDropServer, .standard).streamReply(to: prompt) { chunk in
+                dropDeltas.append(chunk)
+                dropGate.signal()
+            }
+        } == .offline)
+        #expect(dropDeltas.values == ["Partial"])
+        #expect(midDropServer.received.count == 1)
+    }
+}
+
+private final class DeltaCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var chunks: [String] = []
+    func append(_ chunk: String) { lock.withLock { chunks.append(chunk) } }
+    var values: [String] { lock.withLock { chunks } }
 }
 
 struct VolcengineTests {

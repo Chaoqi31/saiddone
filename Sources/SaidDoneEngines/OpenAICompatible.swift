@@ -1,6 +1,50 @@
 import Foundation
 import SaidDoneCore
 
+/// Incremental parser for OpenAI-compatible Server-Sent Events (`text/event-stream`).
+struct SSEParser: Sendable {
+    enum Event: Equatable, Sendable {
+        case delta(String)
+        case done
+        case ignore
+    }
+
+    private(set) var isDone = false
+    private(set) var sawDataEvent = false
+
+    mutating func parseLine(_ rawLine: String) -> Event {
+        guard !isDone else { return .done }
+        let line = rawLine.hasSuffix("\r") ? String(rawLine.dropLast()) : rawLine
+        if line.isEmpty || line.hasPrefix(":") { return .ignore }
+        guard line.hasPrefix("data:") else { return .ignore }
+
+        var payload = line.dropFirst(5)
+        if payload.first == " " { payload = payload.dropFirst() }
+        let trimmed = payload.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty { return .ignore }
+        if trimmed == "[DONE]" {
+            isDone = true
+            sawDataEvent = true
+            return .done
+        }
+
+        guard let data = trimmed.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let choices = json["choices"] as? [[String: Any]]
+        else {
+            return .ignore
+        }
+        sawDataEvent = true
+        guard let delta = choices.first?["delta"] as? [String: Any],
+              let content = delta["content"] as? String,
+              !content.isEmpty
+        else {
+            return .ignore
+        }
+        return .delta(content)
+    }
+}
+
 /// One client for every OpenAI-compatible endpoint: `/chat/completions`, `/audio/transcriptions` and `/models`.
 struct OpenAICompatible: Sendable {
     let baseURL: URL
@@ -24,13 +68,104 @@ struct OpenAICompatible: Sendable {
 
     func chatOutcome(model: String, _ prompt: Prompt, dialect: ChatDialect?,
                      includeReasoningSwitch: Bool = true) async throws(EngineError) -> ChatOutcome {
+        let request = chatRequest(model: model, prompt, dialect: dialect,
+                                  includeReasoningSwitch: includeReasoningSwitch, stream: false)
+        switch try await HTTP.perform(request, on: session) {
+        case let .rejected(status, data, error):
+            return .rejected(status: status, body: data, error: error)
+        case let .success(data, _):
+            guard let content = Self.decodeChatJSON(data) else { throw .badResponse }
+            return .success(content)
+        }
+    }
+
+    func chatStreamOutcome(model: String, _ prompt: Prompt, dialect: ChatDialect?,
+                           includeReasoningSwitch: Bool = true,
+                           onDelta: @escaping @Sendable (String) -> Void) async throws(EngineError) -> ChatOutcome {
+        let request = chatRequest(model: model, prompt, dialect: dialect,
+                                  includeReasoningSwitch: includeReasoningSwitch, stream: true)
+        var attempt = 0
+        while true {
+            var emittedAnyChunk = false
+            var failure: EngineError
+            var retryable: Bool
+            do {
+                let (bytes, response) = try await session.bytes(for: request)
+                guard let http = response as? HTTPURLResponse else { throw EngineError.badResponse }
+                if !(200..<300).contains(http.statusCode) {
+                    let data = try await HTTP.readData(from: bytes, limit: 64 * 1024)
+                    failure = HTTP.error(status: http.statusCode, body: data)
+                    retryable = failure.isTransient
+                    if !retryable {
+                        if case .rejected = failure {
+                            return .rejected(status: http.statusCode, body: data, error: failure)
+                        }
+                        throw failure
+                    }
+                } else {
+                    let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+                    if contentType.contains("text/event-stream") {
+                        var parser = SSEParser()
+                        var accumulated = ""
+                        for try await line in bytes.lines {
+                            if Task.isCancelled { throw EngineError.cancelled }
+                            switch parser.parseLine(line) {
+                            case let .delta(chunk):
+                                emittedAnyChunk = true
+                                accumulated += chunk
+                                onDelta(chunk)
+                            case .done:
+                                return .success(accumulated)
+                            case .ignore:
+                                break
+                            }
+                        }
+                        if Task.isCancelled { throw EngineError.cancelled }
+                        guard parser.sawDataEvent else { throw EngineError.badResponse }
+                        return .success(accumulated)
+                    } else {
+                        let data = try await HTTP.readData(from: bytes)
+                        if let content = Self.decodeChatJSON(data) {
+                            if !content.isEmpty {
+                                emittedAnyChunk = true
+                                onDelta(content)
+                            }
+                            return .success(content)
+                        }
+                        if let sseText = Self.decodeBufferedSSE(data, onDelta: { chunk in
+                            emittedAnyChunk = true
+                            onDelta(chunk)
+                        }) {
+                            return .success(sseText)
+                        }
+                        throw EngineError.badResponse
+                    }
+                }
+            } catch let error as URLError {
+                failure = HTTP.error(error)
+                retryable = !emittedAnyChunk && HTTP.isRetryable(error)
+            } catch let error as EngineError {
+                throw error
+            } catch is CancellationError {
+                throw .cancelled
+            } catch {
+                throw Task.isCancelled ? .cancelled : .badResponse
+            }
+            guard !emittedAnyChunk, attempt < 2, retryable, !Task.isCancelled else { throw failure }
+            attempt += 1
+            do { try await Task.sleep(for: .milliseconds(400 * attempt * attempt)) } catch { throw .cancelled }
+        }
+    }
+
+    private func chatRequest(model: String, _ prompt: Prompt, dialect: ChatDialect?,
+                             includeReasoningSwitch: Bool, stream: Bool) -> URLRequest {
         var body: [String: Any] = [
             "model": model,
             "messages": [
                 ["role": "system", "content": prompt.system],
                 ["role": "user", "content": prompt.user],
             ],
-            "stream": false,
+            "stream": stream,
         ]
         if let dialect {
             body["temperature"] = 0
@@ -54,17 +189,37 @@ struct OpenAICompatible: Sendable {
         let timeout: TimeInterval = prompt.maxOutputTokens <= 1_200 ? 18 : 60
         var request = request("chat/completions", method: "POST", timeout: timeout)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        switch try await HTTP.perform(request, on: session) {
-        case let .rejected(status, data, error):
-            return .rejected(status: status, body: data, error: error)
-        case let .success(data, _):
-            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let choices = json["choices"] as? [[String: Any]],
-                  let message = choices.first?["message"] as? [String: Any]
-            else { throw .badResponse }
-            return .success(message["content"] as? String ?? "")
+        if stream {
+            request.setValue("text/event-stream, application/json", forHTTPHeaderField: "Accept")
         }
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        return request
+    }
+
+    private static func decodeChatJSON(_ data: Data) -> String? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let choices = json["choices"] as? [[String: Any]],
+              let message = choices.first?["message"] as? [String: Any]
+        else { return nil }
+        return message["content"] as? String ?? ""
+    }
+
+    private static func decodeBufferedSSE(_ data: Data, onDelta: (String) -> Void) -> String? {
+        guard let text = String(data: data, encoding: .utf8) else { return nil }
+        var parser = SSEParser()
+        var accumulated = ""
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            switch parser.parseLine(String(line)) {
+            case let .delta(chunk):
+                accumulated += chunk
+                onDelta(chunk)
+            case .done:
+                return accumulated
+            case .ignore:
+                break
+            }
+        }
+        return parser.sawDataEvent ? accumulated : nil
     }
 
     func transcribe(model: String, audio: EncodedAudio, hints: RecognitionHints) async throws(EngineError) -> String {
@@ -146,7 +301,7 @@ struct EncodedAudio: Sendable {
 /// A request that turns reasoning off only strips `reasoning_effort`/`thinking` on an HTTP 400 whose
 /// body actually references `reasoning_effort`, `reasoning`, or `thinking` (so non-reasoning models
 /// like `gpt-4o-mini` under the OpenAI preset work without silently dropping reasoning-off on GLM/GPT-5).
-actor CloudChatModel: ChatModel {
+actor CloudChatModel: StreamingChatModel {
     private let transport: OpenAICompatible
     private let model: String
     private var dialect: ChatDialect?
@@ -159,23 +314,36 @@ actor CloudChatModel: ChatModel {
     }
 
     func reply(to prompt: Prompt) async throws(EngineError) -> String {
-        switch try await transport.chatOutcome(model: model, prompt, dialect: dialect,
-                                               includeReasoningSwitch: includeReasoningSwitch) {
+        try await streamReply(to: prompt, onDelta: { _ in })
+    }
+
+    func streamReply(to prompt: Prompt, onDelta: @escaping @Sendable (String) -> Void) async throws(EngineError) -> String {
+        switch try await transport.chatStreamOutcome(model: model, prompt, dialect: dialect,
+                                                     includeReasoningSwitch: includeReasoningSwitch,
+                                                     onDelta: onDelta) {
         case let .success(text):
             return text
         case let .rejected(status, body, error):
             guard status == 400 else { throw error }
             switch dialect {
             case .standard:
-                let reply = try await transport.chat(model: model, prompt, dialect: nil)
-                dialect = nil
-                return reply
+                switch try await transport.chatStreamOutcome(model: model, prompt, dialect: nil, onDelta: onDelta) {
+                case let .success(reply):
+                    dialect = nil
+                    return reply
+                case let .rejected(_, _, fallbackError):
+                    throw fallbackError
+                }
             case .openAI, .thinkingOff:
                 guard includeReasoningSwitch, Self.mentionsReasoningParameter(in: body) else { throw error }
-                let reply = try await transport.chat(model: model, prompt, dialect: dialect,
-                                                     includeReasoningSwitch: false)
-                includeReasoningSwitch = false
-                return reply
+                switch try await transport.chatStreamOutcome(model: model, prompt, dialect: dialect,
+                                                             includeReasoningSwitch: false, onDelta: onDelta) {
+                case let .success(reply):
+                    includeReasoningSwitch = false
+                    return reply
+                case let .rejected(_, _, fallbackError):
+                    throw fallbackError
+                }
             case nil:
                 throw error
             }

@@ -19,10 +19,20 @@ func failure(_ body: () async throws -> Void) async -> EngineError? {
 final class StubServer: @unchecked Sendable {
     enum Reply {
         case http(Int, headers: [String: String] = [:], body: Data = Data())
+        case stream(Int, headers: [String: String] = ["Content-Type": "text/event-stream"], chunks: [Data],
+                    failAfterChunks: URLError.Code? = nil, waitBeforeFail: DispatchSemaphore? = nil)
         case failure(URLError.Code)
 
         static func json(_ object: Any, status: Int = 200, headers: [String: String] = [:]) -> Reply {
             .http(status, headers: headers, body: try! JSONSerialization.data(withJSONObject: object))
+        }
+
+        static func sse(_ lines: [String], status: Int = 200,
+                        headers: [String: String] = ["Content-Type": "text/event-stream"],
+                        failAfterChunks: URLError.Code? = nil,
+                        waitBeforeFail: DispatchSemaphore? = nil) -> Reply {
+            .stream(status, headers: headers, chunks: lines.map { Data($0.utf8) },
+                    failAfterChunks: failAfterChunks, waitBeforeFail: waitBeforeFail)
         }
     }
 
@@ -65,9 +75,12 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
 
     static func register(_ server: StubServer) { lock.withLock { servers[server.host] = server } }
 
+    private let stateLock = NSLock()
+    private var stopped = false
+
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-    override func stopLoading() {}
+    override func stopLoading() { stateLock.withLock { stopped = true } }
 
     override func startLoading() {
         guard let host = request.url?.host, let server = Self.lock.withLock({ Self.servers[host] }) else {
@@ -83,6 +96,37 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: body)
             client?.urlProtocolDidFinishLoading(self)
+        case let .stream(status, headers, chunks, failAfterChunks, waitBeforeFail):
+            let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1",
+                                           headerFields: headers)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            if let waitBeforeFail {
+                let proto = self
+                DispatchQueue.global(qos: .userInitiated).async {
+                    for chunk in chunks {
+                        if proto.stateLock.withLock({ proto.stopped }) { return }
+                        proto.client?.urlProtocol(proto, didLoad: chunk)
+                    }
+                    _ = waitBeforeFail.wait(timeout: .now() + .seconds(5))
+                    if proto.stateLock.withLock({ proto.stopped }) { return }
+                    if let code = failAfterChunks {
+                        proto.client?.urlProtocol(proto, didFailWithError: URLError(code))
+                    } else {
+                        proto.client?.urlProtocolDidFinishLoading(proto)
+                    }
+                }
+            } else {
+                for chunk in chunks {
+                    if stateLock.withLock({ stopped }) { return }
+                    client?.urlProtocol(self, didLoad: chunk)
+                }
+                if stateLock.withLock({ stopped }) { return }
+                if let code = failAfterChunks {
+                    client?.urlProtocol(self, didFailWithError: URLError(code))
+                } else {
+                    client?.urlProtocolDidFinishLoading(self)
+                }
+            }
         }
     }
 

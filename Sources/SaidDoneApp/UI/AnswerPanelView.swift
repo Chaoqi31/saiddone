@@ -77,18 +77,32 @@ struct AnswerPanelView: View {
                 .fill(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.07))
                 .frame(height: 0.5)
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(Array(Self.parseBlocks(answer.text).enumerated()), id: \.offset) { _, block in
-                        MarkdownBlockView(block: block)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(Array(Self.parseBlocks(answer.text).enumerated()), id: \.offset) { _, block in
+                                MarkdownBlockView(block: block)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        Color.clear
+                            .frame(height: 0)
+                            .id("answer-bottom")
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxHeight: 360)
+                .fixedSize(horizontal: false, vertical: true)
+                .onChange(of: answer.text) { _, _ in
+                    guard answer.isStreaming else { return }
+                    proxy.scrollTo("answer-bottom", anchor: .bottom)
+                }
             }
-            .frame(maxHeight: 360)
-            .fixedSize(horizontal: false, vertical: true)
 
             HStack(spacing: 8) {
+                if answer.isStreaming {
+                    StreamingAnswerIndicator()
+                }
                 Spacer()
                 Button(action: panel.copy) {
                     HStack(spacing: 5) {
@@ -101,12 +115,14 @@ struct AnswerPanelView: View {
                     }
                 }
                 .buttonStyle(AnswerActionButtonStyle(prominent: false, highlighted: panel.copied))
+                .disabled(answer.isStreaming)
                 .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.78), value: panel.copied)
 
                 Button(action: { panel.insert() }) {
                     Text(tr("Insert"))
                 }
                 .buttonStyle(AnswerActionButtonStyle(prominent: true))
+                .disabled(answer.isStreaming)
             }
             .padding(.top, 2)
         }
@@ -380,16 +396,47 @@ private struct AnswerCloseButtonStyle: ButtonStyle {
     }
 }
 
+private struct StreamingAnswerIndicator: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pulsing = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(
+                    colorScheme == .dark
+                        ? Color(red: 0.75, green: 0.44, blue: 0.99)
+                        : Color(red: 0.60, green: 0.36, blue: 0.97)
+                )
+                .frame(width: 6, height: 6)
+                .opacity(reduceMotion ? 0.85 : (pulsing ? 0.35 : 0.95))
+            Text(tr("Answering…"))
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.secondary)
+        }
+        .onAppear {
+            guard !reduceMotion else { return }
+            withAnimation(.easeInOut(duration: 0.85).repeatForever(autoreverses: true)) {
+                pulsing = true
+            }
+        }
+    }
+}
+
 private struct AnswerActionButtonStyle: ButtonStyle {
     let prominent: Bool
     var highlighted = false
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
     @State private var isHovering = false
 
     func makeBody(configuration: Configuration) -> some View {
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let activeHover = isEnabled && isHovering
+        let activePress = isEnabled && configuration.isPressed
         configuration.label
             .font(.system(size: 12, weight: prominent ? .semibold : .medium))
             .foregroundStyle(prominent ? Color.white : (highlighted ? Color.green : Color.primary))
@@ -397,13 +444,13 @@ private struct AnswerActionButtonStyle: ButtonStyle {
             .frame(height: 26)
             .background {
                 if prominent {
-                    shape.fill(Color.accentColor.opacity(configuration.isPressed ? 0.82 : (isHovering ? 0.94 : 1.0)))
+                    shape.fill(Color.accentColor.opacity(activePress ? 0.82 : (activeHover ? 0.94 : 1.0)))
                 } else if highlighted {
                     shape.fill(Color.green.opacity(colorScheme == .dark ? 0.18 : 0.12))
                 } else {
                     let base = colorScheme == .dark ? 0.10 : 0.06
                     let hover = colorScheme == .dark ? 0.16 : 0.10
-                    shape.fill(Color.primary.opacity(configuration.isPressed ? hover + 0.04 : (isHovering ? hover : base)))
+                    shape.fill(Color.primary.opacity(activePress ? hover + 0.04 : (activeHover ? hover : base)))
                 }
             }
             .overlay {
@@ -414,10 +461,11 @@ private struct AnswerActionButtonStyle: ButtonStyle {
                     lineWidth: 0.7
                 )
             }
+            .opacity(isEnabled ? 1.0 : 0.45)
             .contentShape(shape)
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.95 : 1.0)
-            .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.74), value: configuration.isPressed)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovering)
+            .scaleEffect(activePress && !reduceMotion ? 0.95 : 1.0)
+            .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.74), value: activePress)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: activeHover)
             .onHover { isHovering = $0 }
     }
 }

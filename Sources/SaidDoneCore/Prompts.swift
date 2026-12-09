@@ -229,6 +229,68 @@ public enum Ask {
     }
 }
 
+/// Incremental filter for streamed Ask replies: buffers only until the `"EDIT:"` / `"ANSWER:"` header (or non-header
+/// prose) is decided, strips the header prefix, and suppresses streaming when an `"EDIT:"` reply will replace a
+/// non-empty selection instead of opening the answer panel.
+public struct AskStreamFilter: Sendable {
+    private let hasSelection: Bool
+    private var raw = ""
+    private var suppressed = false
+    private var lastEmitted = ""
+
+    public init(selection: String) {
+        self.hasSelection = !selection.isEmpty
+    }
+
+    public mutating func feed(_ delta: String) -> String? {
+        guard !suppressed, !delta.isEmpty else { return nil }
+        raw += delta
+
+        let trimmed = Self.dropLeadingWhitespace(raw[...])
+        guard !trimmed.isEmpty else { return nil }
+
+        let effective: Substring
+        if trimmed.hasPrefix("<think>") {
+            guard let end = trimmed.range(of: "</think>", options: .backwards) else { return nil }
+            effective = Self.dropLeadingWhitespace(trimmed[end.upperBound...])
+        } else if "<think>".hasPrefix(trimmed) {
+            return nil
+        } else {
+            effective = trimmed
+        }
+        guard !effective.isEmpty else { return nil }
+
+        let bodySlice: Substring
+        if effective.hasPrefix("EDIT:") {
+            if hasSelection {
+                suppressed = true
+                return nil
+            }
+            bodySlice = Self.dropLeadingWhitespace(effective.dropFirst(5))
+        } else if effective.hasPrefix("ANSWER:") {
+            bodySlice = Self.dropLeadingWhitespace(effective.dropFirst(7))
+        } else if "EDIT:".hasPrefix(effective) || "ANSWER:".hasPrefix(effective) {
+            return nil
+        } else {
+            bodySlice = effective
+        }
+
+        guard !bodySlice.isEmpty else { return nil }
+        let body = String(bodySlice)
+        guard body != lastEmitted else { return nil }
+        lastEmitted = body
+        return body
+    }
+
+    private static func dropLeadingWhitespace(_ s: Substring) -> Substring {
+        var idx = s.startIndex
+        while idx < s.endIndex && (s[idx].isWhitespace || s[idx].isNewline) {
+            s.formIndex(after: &idx)
+        }
+        return s[idx...]
+    }
+}
+
 /// A spoken web search ("search swift actors on YouTube", "在百度上搜一下天气"), answered by opening the results page
 /// instead of asking a model. `site` is nil when the user asked to search without naming where; the caller decides
 /// whether to answer inline from real results or fall back to opening a results page.

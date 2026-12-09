@@ -51,6 +51,7 @@ final class Dictation {
     typealias ContextCapture = @Sendable (String?, String?, pid_t?, ScreenContextMode) async -> ActiveContext
 
     @ObservationIgnored private var running: (id: JobID, task: Task<Void, Never>)?
+    @ObservationIgnored private var streamingAnswerJobID: JobID?
     @ObservationIgnored private var selection: (recording: RecordingID, task: Task<String, Never>)?
     @ObservationIgnored private var contextCapture: (recording: RecordingID, task: Task<ActiveContext, Never>)?
     @ObservationIgnored private var pendingAskSelections: [JobID: Task<String, Never>] = [:]
@@ -216,6 +217,10 @@ final class Dictation {
             }
         case let .cancelJob(id):
             if running?.id == id {
+                if streamingAnswerJobID == id {
+                    streamingAnswerJobID = nil
+                    if answers.current?.isStreaming == true { answers.close() }
+                }
                 running?.task.cancel()
             } else {
                 cancelled.insert(id)
@@ -376,6 +381,7 @@ final class Dictation {
             jobs[id]?.siteTask?.cancel()
             jobs[id]?.contextTask?.cancel()
             jobs[id] = nil
+            if streamingAnswerJobID == id { streamingAnswerJobID = nil }
             running = nil
             stage = nil
             raise(.jobEnded(id))
@@ -449,23 +455,49 @@ final class Dictation {
                     throw PipelineFailure(reason: Failure(error), stage: .preparing, transcript: nil)
                 }
             }
+            let onPartialAnswer: (@Sendable (String, String) -> Void)?
+            if case .ask = job.request {
+                streamingAnswerJobID = id
+                onPartialAnswer = { [weak self] question, partial in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.streamingAnswerJobID == id,
+                              let running = self.running, running.id == id,
+                              !running.task.isCancelled, !self.cancelled.contains(id)
+                        else { return }
+                        self.answers.showStreaming(question: question, text: partial)
+                    }
+                }
+            } else {
+                onPartialAnswer = nil
+            }
             let result = try await pipeline.run(job.audio, job.request, context,
                                                 budget: Self.aiBudget(for: setup, audio: job.audio.length,
                                                                       request: job.request),
                                                 resolveTone: resolveTone,
-                                                resolveContext: resolveContext) { stage in
+                                                resolveContext: resolveContext,
+                                                onPartialAnswer: onPartialAnswer) { stage in
                 Task { @MainActor [weak self] in self?.setStage(stage, for: id) }
             }
+            let wasStreamingAnswer = (streamingAnswerJobID == id)
+            if wasStreamingAnswer { streamingAnswerJobID = nil }
             if cancelled.remove(id) != nil || Task.isCancelled {
+                if wasStreamingAnswer || answers.current?.isStreaming == true { answers.close() }
                 throw PipelineFailure(reason: .cancelled, stage: stage ?? .polishing, transcript: result.transcript)
             }
             transcript = result.transcript
             outcome = deliver(result.output, question: result.transcript, for: job)
+            if wasStreamingAnswer, answers.current?.isStreaming == true {
+                answers.close()
+            }
             await job.historyOpenTask?.value
             if outcome.text != nil {
                 await history.recordUsage(result.transcript, spokenSeconds: job.audio.duration)
             }
         } catch {
+            if streamingAnswerJobID == id || answers.current?.isStreaming == true {
+                if streamingAnswerJobID == id { streamingAnswerJobID = nil }
+                answers.close()
+            }
             transcript = error.transcript
             outcome = .failed(error.reason)
             if error.reason != .cancelled {
@@ -612,6 +644,13 @@ final class AnswerPanel {
     struct Answer: Equatable {
         let question: String
         let text: String
+        let isStreaming: Bool
+
+        init(question: String, text: String, isStreaming: Bool = false) {
+            self.question = question
+            self.text = text
+            self.isStreaming = isStreaming
+        }
     }
 
     private(set) var current: Answer?
@@ -624,10 +663,20 @@ final class AnswerPanel {
 
     init(inserter: Inserter) { self.inserter = inserter }
 
+    func showStreaming(question: String, text: String) {
+        let next = Answer(question: question, text: text, isStreaming: true)
+        guard current != next else { return }
+        if current == nil || current?.question != question {
+            copiedResetTask?.cancel()
+            copied = false
+        }
+        current = next
+    }
+
     func show(question: String, answer: String) {
         copiedResetTask?.cancel()
         copied = false
-        current = Answer(question: question, text: answer)
+        current = Answer(question: question, text: answer, isStreaming: false)
     }
 
     func close() {
@@ -637,7 +686,7 @@ final class AnswerPanel {
     }
 
     func copy() {
-        guard let current else { return }
+        guard let current, !current.isStreaming else { return }
         inserter.copy(current.text)
         copied = true
         copiedResetTask?.cancel()
@@ -650,7 +699,7 @@ final class AnswerPanel {
 
     @discardableResult
     func insert() -> Inserter.Result? {
-        guard let current else { return nil }
+        guard let current, !current.isStreaming else { return nil }
         let result = inserter.paste(current.text)
         close()
         if result == .copied { onCopiedFallback?() }

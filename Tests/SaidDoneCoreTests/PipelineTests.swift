@@ -254,6 +254,121 @@ struct PipelineTests {
         #expect(result.output == .insert("Done."))
         #expect(chat.prompts.first?.system.contains("Formal engineering tone") == true)
     }
+
+    @Test func askStreamFilterStripsHeadersHandlesChunkBoundariesAndSuppressesEdits() {
+        // 1. ANSWER: split across chunks, leading whitespace stripped, raw header never emitted.
+        var answerFilter = AskStreamFilter(selection: "")
+        var emitted: [String] = []
+        for chunk in ["  \n", "ANS", "WER:", "\n", "Hello", " ", "world"] {
+            if let text = answerFilter.feed(chunk) { emitted.append(text) }
+        }
+        #expect(emitted == ["Hello", "Hello ", "Hello world"])
+        #expect(emitted.allSatisfy { !$0.contains("ANSWER:") })
+
+        // 2. EDIT: with non-empty selection is completely suppressed.
+        var editFilter = AskStreamFilter(selection: "old text")
+        var editEmitted: [String] = []
+        for chunk in ["ED", "IT:", "\n", "Rewritten", " text"] {
+            if let text = editFilter.feed(chunk) { editEmitted.append(text) }
+        }
+        #expect(editEmitted.isEmpty)
+
+        // 3. EDIT: with empty selection strips EDIT: and streams body (matching Ask.parse).
+        var emptySelEdit = AskStreamFilter(selection: "")
+        var emptySelEmitted: [String] = []
+        for chunk in ["ED", "IT:\n", "Direct answer"] {
+            if let text = emptySelEdit.feed(chunk) { emptySelEmitted.append(text) }
+        }
+        #expect(emptySelEmitted == ["Direct answer"])
+
+        // 4. Ambiguous prefix "ANSWER" (6 chars) buffers until 7th char diverges ("S"), then emits full prose.
+        var proseFilter = AskStreamFilter(selection: "")
+        #expect(proseFilter.feed("ANS") == nil)
+        #expect(proseFilter.feed("WER") == nil)
+        #expect(proseFilter.feed("S are clear.") == "ANSWERS are clear.")
+
+        // 5. Model omits header completely -> emits prose directly.
+        var directFilter = AskStreamFilter(selection: "")
+        #expect(directFilter.feed("Swift ") == "Swift ")
+        #expect(directFilter.feed("6.2") == "Swift 6.2")
+
+        // 6. Non-empty selection with ANSWER: still streams the answer body cleanly.
+        var selAnswerFilter = AskStreamFilter(selection: "let x = 1")
+        #expect(selAnswerFilter.feed("ANSWER:\nIt declares ") == "It declares ")
+        #expect(selAnswerFilter.feed("a constant.") == "It declares a constant.")
+
+        // 7. Leading <think> block is held until </think> closes, then ANSWER: is stripped.
+        var thinkFilter = AskStreamFilter(selection: "")
+        #expect(thinkFilter.feed("<thi") == nil)
+        #expect(thinkFilter.feed("nk>secret reasoning") == nil)
+        #expect(thinkFilter.feed("</think>\nANS") == nil)
+        #expect(thinkFilter.feed("WER:\nVisible") == "Visible")
+    }
+
+    @Test func streamingAskPipelineEmitsCleanPartialsAndSuppressesEditStreaming() async throws {
+        // 1. Pure Ask streams cleaned partial answers and finishes with .answer.
+        let streamingChat = ScriptedStreamingChat(chunks: ["ANS", "WER:\n", "Swift ", "is fast."])
+        let pipeline = Pipeline(transcriber: StubTranscriber(result: .success("what is swift")), chat: streamingChat)
+        let partials = PartialRecorder()
+        let result = try await pipeline.run(speech, .ask(selection: ""), JobContext(), budget: .seconds(5),
+                                            onPartialAnswer: { q, body in partials.append((q, body)) })
+        #expect(result.output == .answer("Swift is fast."))
+        #expect(partials.values.map(\.0) == ["what is swift", "what is swift"])
+        #expect(partials.values.map(\.1) == ["Swift ", "Swift is fast."])
+
+        // 2. Ask with selection and EDIT: emits zero partials and returns .replaceSelection.
+        let editChat = ScriptedStreamingChat(chunks: ["ED", "IT:\n", "Shorter."])
+        let editPipeline = Pipeline(transcriber: StubTranscriber(result: .success("shorten it")), chat: editChat)
+        let editPartials = PartialRecorder()
+        let editResult = try await editPipeline.run(speech, .ask(selection: "A very long sentence."), JobContext(),
+                                                    budget: .seconds(5),
+                                                    onPartialAnswer: { q, body in editPartials.append((q, body)) })
+        #expect(editResult.output == .replaceSelection("Shorter."))
+        #expect(editPartials.values.isEmpty)
+
+        // 3. Dictate does not emit partial answers even if onPartialAnswer is provided.
+        let dictateChat = ScriptedStreamingChat(chunks: ["Clean ", "text."])
+        let dictatePipeline = Pipeline(transcriber: StubTranscriber(result: .success("um clean text")), chat: dictateChat)
+        let dictatePartials = PartialRecorder()
+        let dictateResult = try await dictatePipeline.run(speech, .dictate, JobContext(), budget: .seconds(5),
+                                                          onPartialAnswer: { q, body in dictatePartials.append((q, body)) })
+        #expect(dictateResult.output == .insert("Clean text."))
+        #expect(dictatePartials.values.isEmpty)
+    }
+}
+
+private final class ScriptedStreamingChat: StreamingChatModel, @unchecked Sendable {
+    let chunks: [String]
+    let chunkDelay: Duration
+
+    init(chunks: [String], chunkDelay: Duration = .zero) {
+        self.chunks = chunks
+        self.chunkDelay = chunkDelay
+    }
+
+    func reply(to prompt: Prompt) async throws(EngineError) -> String {
+        try await streamReply(to: prompt, onDelta: { _ in })
+    }
+
+    func streamReply(to prompt: Prompt, onDelta: @escaping @Sendable (String) -> Void) async throws(EngineError) -> String {
+        var full = ""
+        for chunk in chunks {
+            if chunkDelay > .zero {
+                do { try await Task.sleep(for: chunkDelay) } catch { throw .cancelled }
+            }
+            if Task.isCancelled { throw .cancelled }
+            full += chunk
+            onDelta(chunk)
+        }
+        return full
+    }
+}
+
+private final class PartialRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [(String, String)] = []
+    func append(_ pair: (String, String)) { lock.withLock { items.append(pair) } }
+    var values: [(String, String)] { lock.withLock { items } }
 }
 
 private final class StageRecorder: @unchecked Sendable {

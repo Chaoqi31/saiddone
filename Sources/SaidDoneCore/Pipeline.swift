@@ -148,6 +148,11 @@ public protocol ChatModel: Sendable {
     func reply(to prompt: Prompt) async throws(EngineError) -> String
 }
 
+/// Optional streaming capability for chat models that emit incremental text deltas as tokens arrive.
+public protocol StreamingChatModel: ChatModel {
+    func streamReply(to prompt: Prompt, onDelta: @escaping @Sendable (String) -> Void) async throws(EngineError) -> String
+}
+
 /// One page a web search returned.
 public struct SearchHit: Equatable, Sendable {
     public let title: String
@@ -278,7 +283,8 @@ public struct Pipeline: Sendable {
     public func run(_ audio: AudioSamples, _ request: Request, _ context: JobContext, budget: Duration?,
                     stage report: @escaping @Sendable (Stage) -> Void = { _ in })
     async throws(PipelineFailure) -> PipelineResult {
-        try await run(audio, request, context, budget: budget, resolveTone: nil, resolveContext: nil, stage: report)
+        try await run(audio, request, context, budget: budget, resolveTone: nil, resolveContext: nil,
+                      onPartialAnswer: nil, stage: report)
     }
 
     public func run(_ audio: AudioSamples, _ request: Request, _ context: JobContext, budget: Duration?,
@@ -286,12 +292,22 @@ public struct Pipeline: Sendable {
                     stage report: @escaping @Sendable (Stage) -> Void = { _ in })
     async throws(PipelineFailure) -> PipelineResult {
         try await run(audio, request, context, budget: budget, resolveTone: nil, resolveContext: resolveContext,
-                      stage: report)
+                      onPartialAnswer: nil, stage: report)
     }
 
     public func run(_ audio: AudioSamples, _ request: Request, _ context: JobContext, budget: Duration?,
                     resolveTone: (@Sendable () async -> String?)?,
                     resolveContext: (@Sendable () async -> ActiveContext?)? = nil,
+                    stage report: @escaping @Sendable (Stage) -> Void = { _ in })
+    async throws(PipelineFailure) -> PipelineResult {
+        try await run(audio, request, context, budget: budget, resolveTone: resolveTone, resolveContext: resolveContext,
+                      onPartialAnswer: nil, stage: report)
+    }
+
+    public func run(_ audio: AudioSamples, _ request: Request, _ context: JobContext, budget: Duration?,
+                    resolveTone: (@Sendable () async -> String?)? = nil,
+                    resolveContext: (@Sendable () async -> ActiveContext?)? = nil,
+                    onPartialAnswer: (@Sendable (String, String) -> Void)?,
                     stage report: @escaping @Sendable (Stage) -> Void = { _ in })
     async throws(PipelineFailure) -> PipelineResult {
         let clock = ContinuousClock()
@@ -370,7 +386,18 @@ public struct Pipeline: Sendable {
         report(stage)
         // One retry on an empty reply: some cloud models occasionally return nothing for real speech.
         for _ in 0..<2 {
-            let reply = await self.reply(to: prompt, budget: budget)
+            let onDelta: (@Sendable (String) -> Void)?
+            if case let .ask(selection) = request, let onPartialAnswer {
+                let filter = LockedAskStreamFilter(selection: selection)
+                onDelta = { delta in
+                    if let partial = filter.feed(delta) {
+                        onPartialAnswer(transcript, partial)
+                    }
+                }
+            } else {
+                onDelta = nil
+            }
+            let reply = await self.reply(to: prompt, budget: budget, onDelta: onDelta)
             if Task.isCancelled { throw PipelineFailure(reason: .cancelled, stage: stage, transcript: transcript) }
             switch reply {
             case nil:
@@ -427,13 +454,55 @@ public struct Pipeline: Sendable {
 
     /// nil = the budget ran out first. The losing side is cancelled; engine work that ignores cancellation
     /// (MLX generation) finishes in the background, so the user is never held hostage by it.
-    private func reply(to prompt: Prompt, budget: Duration?) async -> Result<String, EngineError>? {
+    private func reply(to prompt: Prompt, budget: Duration?,
+                       onDelta: (@Sendable (String) -> Void)? = nil) async -> Result<String, EngineError>? {
         let chat = self.chat
-        let operation: @Sendable () async -> Result<String, EngineError> = {
-            do throws(EngineError) { return .success(try await chat.reply(to: prompt)) } catch { return .failure(error) }
+        let active = ActiveFlag()
+        let forward: (@Sendable (String) -> Void)? = if let onDelta {
+            { chunk in
+                guard active.isActive else { return }
+                onDelta(chunk)
+            }
+        } else {
+            nil
         }
+        let operation: @Sendable () async -> Result<String, EngineError> = {
+            do throws(EngineError) {
+                if let streaming = chat as? any StreamingChatModel, let forward {
+                    return .success(try await streaming.streamReply(to: prompt, onDelta: forward))
+                }
+                return .success(try await chat.reply(to: prompt))
+            } catch {
+                return .failure(error)
+            }
+        }
+        defer { active.deactivate() }
         guard let budget else { return await operation() }
         return await Deadline.race(budget, operation)
+    }
+}
+
+private final class LockedAskStreamFilter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var filter: AskStreamFilter
+
+    init(selection: String) {
+        self.filter = AskStreamFilter(selection: selection)
+    }
+
+    func feed(_ delta: String) -> String? {
+        lock.withLock { filter.feed(delta) }
+    }
+}
+
+private final class ActiveFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var active = true
+
+    var isActive: Bool { lock.withLock { active } }
+
+    func deactivate() {
+        lock.withLock { active = false }
     }
 }
 

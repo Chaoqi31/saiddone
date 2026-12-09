@@ -105,6 +105,7 @@
 "The download failed. Try again, or turn on the download mirror." = "下载失败。请重试，或打开下载镜像。";
 
 /* Answer panel */
+"Answering…" = "正在回答…";
 "Close" = "关闭";
 "Close (Esc)" = "关闭 (Esc)";
 "Copy" = "拷贝";

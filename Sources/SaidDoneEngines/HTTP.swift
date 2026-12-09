@@ -93,6 +93,16 @@ enum HTTP {
         }
     }
 
+    /// Reads bytes from an `AsyncBytes` stream up to an optional byte ceiling (used for error bodies and JSON fallbacks).
+    static func readData(from bytes: URLSession.AsyncBytes, limit: Int? = nil) async throws -> Data {
+        var data = Data()
+        for try await byte in bytes {
+            if let limit, data.count >= limit { break }
+            data.append(byte)
+        }
+        return data
+    }
+
     static func error(status: Int, body: Data) -> EngineError {
         switch status {
         case 401, 403: .unauthorized

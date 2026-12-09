@@ -438,3 +438,85 @@ struct ModelFilesTests {
         #expect(ModelFiles.hasWeights(downloadFolder))
     }
 }
+
+struct PromptPrefixPlanTests {
+    @Test func reusablePrefixLengthAlwaysLeavesAtLeastOneUncachedToken() {
+        let system = Array(1...400)
+        let promptA = system + [501, 502, 503]
+        let promptB = system + [601, 602]
+
+        #expect(PromptPrefixPlan.commonPrefixLength(promptA, promptB) == 400)
+        #expect(PromptPrefixPlan.reusablePrefixLength(cached: promptA, next: promptB) == 400)
+
+        // Identical prompts must still leave >= 1 uncached token for fresh logits.
+        #expect(PromptPrefixPlan.reusablePrefixLength(cached: promptA, next: promptA) == promptA.count - 1)
+        // Next prompt strictly shorter prefix of cached also leaves >= 1 uncached token.
+        #expect(PromptPrefixPlan.reusablePrefixLength(cached: promptA, next: system) == system.count - 1)
+        // Single-token or empty prompts cannot reuse any prefix.
+        #expect(PromptPrefixPlan.reusablePrefixLength(cached: [42], next: [42]) == 0)
+        #expect(PromptPrefixPlan.reusablePrefixLength(cached: [], next: [1, 2]) == 0)
+        #expect(PromptPrefixPlan.reusablePrefixLength(cached: [1, 2], next: []) == 0)
+        #expect(PromptPrefixPlan.reusablePrefixLength(cached: [1, 2], next: [9, 2]) == 0)
+    }
+
+    @Test func trimLayersTrimsEveryLayerAcross32LayersAndRejectsInvalidStates() {
+        // 1. All 32 layers trim from 520 down to 450 (avoiding upstream cache.first-only bug).
+        var layerOffsets = Array(repeating: 520, count: 32)
+        let trimmable = Array(repeating: true, count: 32)
+        var trimCalls: [(Int, Int)] = []
+        let ok = PromptPrefixPlan.trimLayers(layerOffsets, trimmable: trimmable, to: 450) { layer, count in
+            trimCalls.append((layer, count))
+            let actual = min(layerOffsets[layer], count)
+            layerOffsets[layer] -= actual
+            return actual
+        }
+        #expect(ok)
+        #expect(trimCalls.count == 32)
+        #expect(trimCalls.allSatisfy { $0.1 == 70 })
+        #expect(layerOffsets.allSatisfy { $0 == 450 })
+
+        // 2. Already at target succeeds with zero trim calls.
+        var zeroCalls = 0
+        #expect(PromptPrefixPlan.trimLayers(layerOffsets, trimmable: trimmable, to: 450) { _, _ in
+            zeroCalls += 1
+            return 0
+        })
+        #expect(zeroCalls == 0)
+
+        // 3. Non-trimmable layer is rejected before mutating any layer.
+        var mixedTrimmable = Array(repeating: true, count: 32)
+        mixedTrimmable[15] = false
+        var mutated = false
+        #expect(!PromptPrefixPlan.trimLayers(Array(repeating: 500, count: 32), trimmable: mixedTrimmable, to: 400) { _, _ in
+            mutated = true
+            return 100
+        })
+        #expect(!mutated)
+
+        // 4. Uneven layer offsets (offset mismatch) rejected before mutating any layer.
+        var uneven = Array(repeating: 500, count: 32)
+        uneven[17] = 499
+        #expect(!PromptPrefixPlan.trimLayers(uneven, trimmable: trimmable, to: 400) { _, _ in
+            mutated = true
+            return 100
+        })
+        #expect(!mutated)
+
+        // 5. Offset below target rejected before mutating any layer.
+        #expect(!PromptPrefixPlan.trimLayers(Array(repeating: 300, count: 4),
+                                             trimmable: Array(repeating: true, count: 4), to: 400) { _, _ in
+            mutated = true
+            return 0
+        })
+        #expect(!mutated)
+
+        // 6. Partial trim returning fewer tokens than requested fails.
+        #expect(!PromptPrefixPlan.trimLayers([500, 500, 500], trimmable: [true, true, true], to: 450) { layer, count in
+            layer == 1 ? count - 1 : count
+        })
+
+        // 7. Empty or negative target rejected.
+        #expect(!PromptPrefixPlan.trimLayers([], trimmable: [], to: 0) { _, _ in 0 })
+        #expect(!PromptPrefixPlan.trimLayers([10], trimmable: [true], to: -1) { _, _ in 0 })
+    }
+}

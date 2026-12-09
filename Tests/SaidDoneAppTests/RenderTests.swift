@@ -176,6 +176,21 @@ struct RenderTests {
             )
         }
 
+        root.answers.showStreaming(question: "what's a good name for a cat",
+                                   text: "**Miso** is short and warm. Other ideas:\n- Mochi")
+        try render(
+            AnswerPanelView(panel: root.answers).environment(\.controlActiveState, .key),
+            "answer-streaming-\(language)",
+            CGSize(width: 520, height: 280),
+            appearance: .aqua
+        )
+        try render(
+            AnswerPanelView(panel: root.answers).environment(\.controlActiveState, .key),
+            "answer-streaming-dark-\(language)",
+            CGSize(width: 520, height: 280),
+            appearance: .darkAqua
+        )
+
         root.answers.show(question: "what's a good name for a cat",
                           answer: "**Miso** is short and warm. Other ideas:\n- Mochi\n- Pepper\n- `Luna`")
         try render(
