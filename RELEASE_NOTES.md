@@ -1,3 +1,17 @@
+# SaidDone v2.2.0
+
+## New
+
+- **Streaming speech pre-decoding while you talk.** On-device WhisperKit now detects natural pauses with an adaptive noise-floor VAD and pre-decodes completed clauses in the background while you keep speaking, locking auto-detected language early and skipping silent trailing tails so post-stop wait drops dramatically on multi-clause speech.
+- **Volcengine (Doubao) bidirectional WebSocket streaming.** Volcengine speech now streams 200 ms PCM frames live over SAUC WebSocket (`bigmodel_async`) with automatic transparent fallback to HTTP `recognize/flash` when a console key only enables file recognition.
+- **Screen and cursor context via Accessibility (zero screenshots, zero new permissions).** Under **Settings → Personalization → Screen context**, choose **Off**, **Cursor & window** (default), or **Visible window**, plus a separate **Use with cloud AI** toggle. SaidDone reads bounded text around your cursor and window title as soon as recording starts, feeds extracted names and code identifiers into both ASR vocabulary and AI polish, always skips password fields and password managers, redacts secret/key shapes at the boundary, and discards context immediately after insertion.
+- **Live streaming Ask Anything answers.** Cloud OpenAI-compatible endpoints (SSE) and local MLX Qwen models now stream Ask responses token-by-token straight into the floating Markdown panel instead of waiting for the full reply to finish.
+
+## Improved
+
+- **On-device MLX KV prefix caching.** Local Qwen models reuse the prefilled system-prompt KV cache across dictations by trimming every transformer layer back to the shared token prefix, avoiding repeated 1,300+ token prefill work.
+- **Side Notes and out-of-order dictation polish.** Voice Input polish rules now separate verbal background context and reorganize rambling thoughts while preserving every point, keeping dynamic `<context>` strictly in the user message so cloud and local prompt-prefix caches stay hot.
+
 # SaidDone v2.1.0
 
 ## New

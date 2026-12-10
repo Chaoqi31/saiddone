@@ -12,7 +12,7 @@ cd "$(dirname "$0")/.."
 
 CONFIG="${1:-release}"
 APP="dist/SaidDone.app"
-VER="${SAIDDONE_VERSION:-2.1.0}"
+VER="${SAIDDONE_VERSION:-2.2.0}"
 VER="${VER#v}"
 BASE_VER="${VER%%[-+]*}"
 IFS=. read -r V_MAJ V_MIN V_PAT _ <<< "$BASE_VER"
