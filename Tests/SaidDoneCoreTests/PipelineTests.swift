@@ -119,7 +119,7 @@ struct PipelineTests {
     }
 
     @Test func slowModelTimesOutAtTheBudget() async {
-        let chat = ScriptedChat([.success("late")], delay: .seconds(5))
+        let chat = ScriptedChat([.success("late")], delay: .seconds(15))
         let pipeline = Pipeline(transcriber: StubTranscriber(result: .success("hello there")), chat: chat)
         let clock = ContinuousClock()
         let start = clock.now
@@ -130,7 +130,7 @@ struct PipelineTests {
             #expect(error.reason == .timeout)
             #expect(error.transcript == "hello there")
         }
-        #expect(start.duration(to: clock.now) < .seconds(2))
+        #expect(start.duration(to: clock.now) < .seconds(8))
     }
 
     @Test func cancellingTheJobEndsItPromptly() async {

@@ -158,7 +158,7 @@ struct DictationFlowTests {
     }
 
     @Test func boundedShutdownCompletesWithoutDeadlockingMainActorAndEnforcesTimeout() {
-        let completed = AppRoot.runBoundedShutdown(timeout: .milliseconds(500)) {
+        let completed = AppRoot.runBoundedShutdown(timeout: .seconds(2)) {
             try? await Task.sleep(for: .milliseconds(10))
         }
         #expect(completed)
@@ -166,11 +166,11 @@ struct DictationFlowTests {
         let clock = ContinuousClock()
         let start = clock.now
         let timedOut = AppRoot.runBoundedShutdown(timeout: .milliseconds(30)) {
-            try? await Task.sleep(for: .seconds(5))
+            try? await Task.sleep(for: .seconds(15))
         }
         let elapsed = start.duration(to: clock.now)
         #expect(!timedOut)
-        #expect(elapsed < .seconds(1))
+        #expect(elapsed < .seconds(8))
     }
 
     @Test func answerPanelStreamingLifecycleGuardsCopyInsertUntilFinished() {

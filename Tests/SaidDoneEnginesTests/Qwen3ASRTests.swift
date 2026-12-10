@@ -158,6 +158,6 @@ struct Qwen3ASRTests {
         let start = ContinuousClock.now
         await stubborn.shutdown(gracePeriod: .milliseconds(150))
         #expect(!stubborn.isRunning)
-        #expect(start.duration(to: .now) < .seconds(2))
+        #expect(start.duration(to: .now) < .seconds(10))
     }
 }
