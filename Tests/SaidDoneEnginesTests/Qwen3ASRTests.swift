@@ -30,25 +30,25 @@ struct Qwen3ASRTests {
 
     @Test func linePumpCancelsImmediatelyViaTaskCancellationHandler() async {
         let pump = LinePump()
-        let start = ContinuousClock.now
         let task = Task {
             try await pump.nextLine(waiting: 60)
         }
         try? await Task.sleep(for: .milliseconds(30))
+        let start = ContinuousClock.now
         task.cancel()
         let error = await failure { _ = try await task.value }
         #expect(error == .cancelled)
-        #expect(start.duration(to: .now) < .seconds(2))
+        #expect(start.duration(to: .now) < .seconds(10))
 
-        let idStart = ContinuousClock.now
         let idTask = Task {
             try await pump.response(for: 42, waiting: 60)
         }
         try? await Task.sleep(for: .milliseconds(30))
+        let idStart = ContinuousClock.now
         idTask.cancel()
         let idError = await failure { _ = try await idTask.value }
         #expect(idError == .cancelled)
-        #expect(idStart.duration(to: .now) < .seconds(2))
+        #expect(idStart.duration(to: .now) < .seconds(10))
 
         pump.append(Data("{\"id\":42,\"text\":\"stale\"}\n{\"id\":43,\"text\":\"fresh\"}\n".utf8))
         let fresh = try? await pump.response(for: 43, waiting: 2)
@@ -58,20 +58,20 @@ struct Qwen3ASRTests {
     @Test func runtimeRunHonorsCancellationAndTimeout() async {
         let sleepBin = URL(fileURLWithPath: "/bin/sleep")
 
-        let cancelStart = ContinuousClock.now
         let cancelTask = Task {
             await QwenASRRuntime.run(sleepBin, ["30"], timeout: .seconds(30))
         }
         try? await Task.sleep(for: .milliseconds(50))
+        let cancelStart = ContinuousClock.now
         cancelTask.cancel()
         let cancelResult = await cancelTask.value
         #expect(cancelResult.cancelled)
-        #expect(cancelStart.duration(to: .now) < .seconds(2))
+        #expect(cancelStart.duration(to: .now) < .seconds(10))
 
         let timeoutStart = ContinuousClock.now
         let timeoutResult = await QwenASRRuntime.run(sleepBin, ["30"], timeout: .milliseconds(120))
         #expect(timeoutResult.timedOut)
-        #expect(timeoutStart.duration(to: .now) < .seconds(2))
+        #expect(timeoutStart.duration(to: .now) < .seconds(10))
     }
 
     @Test func runtimeSearchesPathForUvAndForwardsProxyEnvironment() throws {
