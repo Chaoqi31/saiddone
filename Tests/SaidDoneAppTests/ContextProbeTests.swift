@@ -402,20 +402,23 @@ struct DictationContextWiringTests {
         offHarness.dictation.start(.dictation)
         await waitUntil { offHarness.backend.pendingCount == 1 }
         offHarness.dictation.cancel()
+        offHarness.backend.resolveNext(with: .superseded)
         #expect(record.withLock(\.calls).isEmpty)
 
         let privateCloud = try makeHarness(mode: .cursor, shareWithCloud: false, localAI: false, probe: probe)
         privateCloud.dictation.start(.dictation)
         await waitUntil { privateCloud.backend.pendingCount == 1 }
         privateCloud.dictation.cancel()
+        privateCloud.backend.resolveNext(with: .superseded)
         #expect(record.withLock(\.calls).isEmpty)
 
         let localHarness = try makeHarness(mode: .window, shareWithCloud: false, localAI: true, probe: probe)
         localHarness.dictation.start(.dictation)
         if Engines.canRunOnDeviceAI {
-            await waitUntil { !record.withLock(\.calls).isEmpty }
+            await waitUntil { !record.withLock(\.calls).isEmpty && localHarness.backend.pendingCount == 1 }
             #expect(record.withLock(\.calls) == [.window])
             localHarness.dictation.cancel()
+            localHarness.backend.resolveNext(with: .superseded)
         } else {
             #expect(localHarness.dictation.notice == .setupNeeded(.onDeviceAIUnavailable))
             #expect(record.withLock(\.calls).isEmpty)
@@ -436,8 +439,9 @@ struct DictationContextWiringTests {
 
         let harness = try makeHarness(mode: .cursor, shareWithCloud: true, probe: slowProbe)
         harness.dictation.start(.dictation)
-        await waitUntil { record.withLock(\.calls).count == 1 }
+        await waitUntil { record.withLock(\.calls).count == 1 && harness.backend.pendingCount == 1 }
         harness.dictation.cancel()
+        harness.backend.resolveNext(with: .superseded)
         await waitUntil { record.withLock(\.cancelledCount) == 1 }
         #expect(record.withLock(\.cancelledCount) == 1)
 

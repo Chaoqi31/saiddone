@@ -88,8 +88,8 @@ func appendSpeech(to capture: Capture, seconds: Double = 1.0, chunkFrames: Int? 
 
 @MainActor
 func waitUntil(timeoutMs: Int = 2_000, _ condition: @MainActor () async -> Bool) async {
-    let steps = max(1, timeoutMs / 5)
-    for _ in 0..<steps {
+    let deadline = ContinuousClock.now + .milliseconds(timeoutMs)
+    while ContinuousClock.now < deadline {
         if await condition() { return }
         try? await Task.sleep(for: .milliseconds(5))
     }
